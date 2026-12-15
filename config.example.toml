@@ -1,19 +1,16 @@
-# Live control is disabled until you enable it on your own LAN.
+# Legacy CLI dry-run example, not the GUI pairing profile.
+# The native application uses its own per-user settings in LocalAppData.
 live = false
 ip = "192.168.1.20"
 token_file = "token.txt"
-log_file = "thermal-purifier.log"
 gpu_index = 0
-open_on_start = true
+open_on_start = false
 poll_seconds = 10
 
 # Rise after 3 consecutive samples; fall after 9.
-medium_up = 65
-high_up = 78
-medium_down = 60
-high_down = 73
 up_samples = 3
 down_samples = 9
-# These are starting values. Verify your purifier's favorite levels.
-medium_level = 6
-high_level = 11
+
+# The GUI stores its personalized thresholds in panel/control.json.
+# GPU defaults 55,65,75,85; optional CPU defaults 75,85,95,100.
+# Favorite fan levels 2,4,5,6,7 (not Xiaomi's room auto mode).

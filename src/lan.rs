@@ -9,6 +9,10 @@ use aes::Aes128;
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -25,9 +29,13 @@ const OFF: &str = "净化器已关闭，已跳过调速";
 pub struct Lan {
     target: SocketAddrV4,
     token: Zeroizing<[u8; 16]>,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Lan {
+    pub(crate) fn cancel_on(&mut self, flag: Arc<AtomicBool>) {
+        self.cancelled = Some(flag);
+    }
     /// Validate configuration locally; this constructor does not use the network.
     pub fn new(ip: &str, token: &str) -> Result<Self, String> {
         let ip = ip
@@ -52,6 +60,7 @@ impl Lan {
         Ok(Self {
             target: SocketAddrV4::new(ip, PORT),
             token: key,
+            cancelled: None,
         })
     }
 
@@ -65,6 +74,13 @@ impl Lan {
         &self,
         timeout: Duration,
     ) -> Result<(Session<'_>, &'static str), String> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return Err("monitor cancelled".into());
+        }
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| NET_ERROR)?;
         socket
             .set_read_timeout(Some(timeout))
@@ -89,6 +105,7 @@ impl Lan {
         let mut session = Session {
             socket,
             token: &self.token,
+            cancelled: self.cancelled.as_deref(),
             did,
             stamp: word(&reply[12..16]),
             id: u16::from_be_bytes(seed) % 9998,
@@ -210,6 +227,7 @@ struct State {
 struct Session<'a> {
     socket: UdpSocket,
     token: &'a [u8; 16],
+    cancelled: Option<&'a AtomicBool>,
     did: u32,
     stamp: u32,
     id: u16,
@@ -220,6 +238,9 @@ impl Session<'_> {
         self.id = self.id % 9998 + 1;
         let request = json!({"id": self.id, "method": method, "params": params});
         let packet = encode(self.token, self.did, self.stamp.wrapping_add(1), &request)?;
+        if self.cancelled.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err("monitor cancelled".into());
+        }
         let raw = exchange(&self.socket, &packet)?;
         let (stamp, mut response) = decode(self.token, self.did, &raw)?;
         if response.get("id").and_then(Value::as_u64) != Some(self.id as u64) {

@@ -1,112 +1,122 @@
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
-
+//! Temperature only. Windows loads the graphics driver's NVML directly, never from
+//! the application directory, PATH or an arbitrary environment variable.
 #[cfg(windows)]
-fn nvidia_smi() -> Result<PathBuf, String> {
-    // These Windows locations are protected by default. Never run a PATH/CWD executable.
-    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot missing")?;
-    let system = PathBuf::from(root).join("System32");
-    let built_in = system.join("nvidia-smi.exe");
-    if built_in.is_file() {
-        return Ok(built_in);
-    }
-    if let Some(programs) = std::env::var_os("ProgramFiles") {
-        let vendor = PathBuf::from(programs)
-            .join("NVIDIA Corporation")
-            .join("NVSMI")
-            .join("nvidia-smi.exe");
-        if vendor.is_file() {
-            return Ok(vendor);
+mod nvml {
+    use std::{ffi::c_void, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    };
+    type Init = unsafe extern "C" fn() -> i32;
+    type Shutdown = unsafe extern "C" fn() -> i32;
+    type ByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type Temp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+    struct Module(HMODULE);
+    impl Drop for Module {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.0);
+            }
         }
     }
-    let drivers = system.join("DriverStore").join("FileRepository");
-    let mut candidates = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(drivers) {
-        for entry in entries.flatten() {
-            let n = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if n.starts_with("nv") && n.contains(".inf_amd64_") {
-                let binary = entry.path().join("nvidia-smi.exe");
-                if binary.is_file() {
-                    let time = binary.metadata().and_then(|m| m.modified()).ok();
-                    candidates.push((time, binary));
+    pub struct Driver {
+        _module: Module,
+        get: ByIndex,
+        temperature: Temp,
+        shutdown: Shutdown,
+    }
+    impl Driver {
+        pub fn open() -> Option<Self> {
+            let dll: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
+            unsafe {
+                let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if module.is_null() {
+                    return None;
+                }
+                let m = Module(module);
+                // The driver is kept alive for the lifetime of all the function pointers.
+                macro_rules! bind {
+                    ($name:literal, $t:ty) => {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(
+                            GetProcAddress(module, concat!($name, "\0").as_ptr())?,
+                        )
+                    };
+                }
+                let init = bind!("nvmlInit_v2", Init);
+                let shutdown = bind!("nvmlShutdown", Shutdown);
+                let get = bind!("nvmlDeviceGetHandleByIndex_v2", ByIndex);
+                let temperature = bind!("nvmlDeviceGetTemperature", Temp);
+                if init() != 0 {
+                    return None;
+                }
+                Some(Self {
+                    _module: m,
+                    get,
+                    temperature,
+                    shutdown,
+                })
+            }
+        }
+        pub fn read(&self, index: u32) -> Option<u8> {
+            let mut device = null_mut();
+            let mut t = 0u32;
+            unsafe {
+                if (self.get)(index, &mut device) != 0
+                    || device.is_null()
+                    || (self.temperature)(device, 0, &mut t) != 0
+                {
+                    return None;
                 }
             }
+            super::validate(t)
         }
     }
-    candidates.sort();
-    candidates
-        .pop()
-        .map(|(_, p)| p)
-        .ok_or_else(|| "nvidia-smi.exe not found in system driver locations".into())
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            unsafe {
+                (self.shutdown)();
+            }
+        }
+    }
 }
-
-#[cfg(not(windows))]
-fn nvidia_smi() -> Result<PathBuf, String> {
-    Ok("nvidia-smi".into())
+fn validate(t: u32) -> Option<u8> {
+    (1..=125).contains(&t).then_some(t as u8)
 }
-
-pub fn read(index: u32) -> Result<u8, String> {
-    let mut cmd = Command::new(nvidia_smi()?);
-    cmd.args([
-        "--query-gpu=temperature.gpu",
-        "--format=csv,noheader,nounits",
-        "-i",
-        &index.to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+#[derive(Default)]
+pub struct Gpu {
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| "could not launch nvidia-smi".to_owned())?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let out = child
-                    .wait_with_output()
-                    .map_err(|_| "could not read GPU temperature")?;
-                return parse(&String::from_utf8_lossy(&out.stdout));
+    driver: Option<nvml::Driver>,
+}
+impl Gpu {
+    pub fn read(&mut self, index: u32) -> Result<u8, String> {
+        #[cfg(windows)]
+        {
+            if self.driver.is_none() {
+                self.driver = nvml::Driver::open();
             }
-            Ok(Some(_)) => return Err("nvidia-smi could not read selected GPU".into()),
-            Ok(None) if start.elapsed() < Duration::from_secs(4) => {
-                thread::sleep(Duration::from_millis(50))
+            if let Some(c) = self.driver.as_ref().and_then(|d| d.read(index)) {
+                return Ok(c);
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("GPU sensor timed out or failed".into());
-            }
+            self.driver = None; // retry after a driver update, sleep or laptop GPU switch
         }
+        #[cfg(not(windows))]
+        {
+            let _ = index;
+        }
+        Err("No valid GPU temperature from the system NVIDIA driver (NVML).".to_owned())
     }
 }
-
-fn parse(value: &str) -> Result<u8, String> {
-    value
-        .trim()
-        .parse::<u8>()
-        .ok()
-        .filter(|t| (1..=125).contains(t))
-        .ok_or_else(|| "no valid GPU temperature".into())
+pub fn read(index: u32) -> Result<u8, String> {
+    Gpu::default().read(index)
 }
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
-    fn accepts_one_gpu_temperature_only() {
-        assert_eq!(parse(" 72\r\n").unwrap(), 72);
-        for reading in ["N/A", "0", "126", "85\n88", ""] {
-            assert!(parse(reading).is_err());
+    fn rejects_spurious_driver_values() {
+        assert_eq!(super::validate(49), Some(49));
+        for v in [0, 126, 300, u32::MAX] {
+            assert!(super::validate(v).is_none());
         }
     }
 }

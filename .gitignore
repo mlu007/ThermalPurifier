@@ -2,6 +2,8 @@
 /config.toml
 /token.txt
 /token-*.txt
+*.dpapi
+*.tmp
 /.miio*
 /panel/
 /dist/

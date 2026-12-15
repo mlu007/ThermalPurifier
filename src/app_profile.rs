@@ -94,18 +94,19 @@ pub fn save_device(path: &Path, ip: &str, new_token: &str) -> Result<(), String>
     let new_file = if new_token.is_empty() {
         None
     } else {
-        config.token_file = PathBuf::from(format!("token-{}.txt", unique()?));
+        config.token_file = PathBuf::from(format!("token-{}.dpapi", unique()?));
         Some(Config::resolve(path, &config.token_file))
     };
     let content = toml::to_string(&config).map_err(|_| "无法生成设备设置")?;
     if let Some(file) = &new_file {
+        let encrypted = protect_token(token.as_bytes(), false)?;
         let mut output = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(file)
             .map_err(|_| "无法创建本地令牌文件")?;
         if output
-            .write_all(token.as_bytes())
+            .write_all(&encrypted)
             .and_then(|_| output.sync_all())
             .is_err()
         {
@@ -121,4 +122,151 @@ pub fn save_device(path: &Path, ip: &str, new_token: &str) -> Result<(), String>
         return Err(e);
     }
     Ok(())
+}
+
+pub fn set_open_on_start(path: &Path, enabled: bool) -> Result<(), String> {
+    let mut cfg = Config::read(path)?;
+    if !cfg.live {
+        return Err("请先验证净化器，再设置联动。".into());
+    }
+    cfg.open_on_start = enabled;
+    let data = toml::to_string(&cfg).map_err(|_| "无法保存联动选项")?;
+    atomic_config(path, data.as_bytes())
+}
+pub fn set_cpu(panel: &Path, enabled: bool) -> Result<(), String> {
+    let file = panel.join("cpu-source.txt");
+    atomic_config(&file, if enabled { b"argus" } else { b"independent" })
+}
+/// Previously paired installations keep their existing, read-only sensor.
+pub fn uses_argus(panel: &Path, existing_pair: bool) -> bool {
+    match fs::read(panel.join("cpu-source.txt")) {
+        Ok(v) => v == b"argus",
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound => existing_pair,
+        Err(_) => false,
+    }
+}
+
+/// Control updates must not expose truncated JSON to the monitoring thread.
+pub fn store_control(panel: &Path, bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= 2048
+        && atomic_config(&panel.join("control.json"), bytes).is_ok()
+}
+
+/// Windows DPAPI binds newly entered device secrets to the current logon.
+/// Keep old files readable without migrating or deleting them on application launch.
+fn protect_token(input: &[u8], decrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        },
+    };
+    use zeroize::{Zeroize, Zeroizing};
+    if input.is_empty() || input.len() > 16384 {
+        return Err("设备令牌长度不正确。".into());
+    }
+    let src = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_ptr().cast_mut(),
+    };
+    let mut dst = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // No CRYPTPROTECT_LOCAL_MACHINE. DPAPI memory is wiped before LocalFree.
+    unsafe {
+        let ok = if decrypt {
+            CryptUnprotectData(
+                &src,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut dst,
+            )
+        } else {
+            CryptProtectData(
+                &src,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut dst,
+            )
+        };
+        if ok == 0 || dst.pbData.is_null() {
+            return Err("Windows 无法保护或读取此用户的配对。".into());
+        }
+        let bytes = std::slice::from_raw_parts_mut(dst.pbData, dst.cbData as usize);
+        let saved = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        LocalFree(dst.pbData.cast());
+        Ok(saved)
+    }
+}
+pub(crate) fn decode_token(input: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    protect_token(input, true)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn independent_by_default_preserve_legacy_pair_and_explicit_override() {
+        let path = std::env::temp_dir().join(format!("tp-prefs-{}", unique().unwrap()));
+        prepare_panel(&path).unwrap();
+        assert!(!uses_argus(&path, false));
+        assert!(uses_argus(&path, true));
+        set_cpu(&path, false).unwrap();
+        assert!(!uses_argus(&path, true));
+        set_cpu(&path, true).unwrap();
+        assert!(uses_argus(&path, false));
+        assert!(store_control(&path, b"{\"paused\":true}"));
+        assert_eq!(
+            fs::read(path.join("control.json")).unwrap(),
+            b"{\"paused\":true}"
+        );
+        let file = path.join("config.toml");
+        fs::write(&file,"live = true\nip = '192.168.1.3'\nopen_on_start = false\ngpu_index = 7\ntoken_file = 'saved.txt'\n").unwrap();
+        set_open_on_start(&file, true).unwrap();
+        let cfg = Config::read(&file).unwrap();
+        assert!(cfg.open_on_start && cfg.live);
+        assert_eq!(cfg.gpu_index, 7);
+        assert_eq!(cfg.token_file, PathBuf::from("saved.txt"));
+        for file in [
+            "config.toml",
+            "control.json",
+            "status.json",
+            "cpu-source.txt",
+        ] {
+            fs::remove_file(path.join(file)).unwrap();
+        }
+        fs::remove_dir(path).unwrap();
+    }
+    #[test]
+    fn new_pair_encrypted_legacy_plaintext_unchanged() {
+        let path = std::env::temp_dir().join(format!("tp-secret-{}", unique().unwrap()));
+        fs::create_dir(&path).unwrap();
+        let dummy = b"abcdef0123456789abcdef0123456789";
+        let blob = protect_token(dummy, false).unwrap();
+        assert_ne!(blob.as_slice(), dummy);
+        let mut cfg = Config {
+            token_file: "example.dpapi".into(),
+            ..Config::default()
+        };
+        let conf = path.join("config.toml");
+        fs::write(path.join("example.dpapi"), &blob).unwrap();
+        assert_eq!(cfg.read_token(&conf).unwrap().as_bytes(), dummy);
+        assert!(decode_token(&blob[..blob.len() / 2]).is_err());
+        cfg.token_file = "previous.txt".into();
+        fs::write(path.join("previous.txt"), dummy).unwrap();
+        assert_eq!(cfg.read_token(&conf).unwrap().as_bytes(), dummy);
+        assert_eq!(fs::read(path.join("previous.txt")).unwrap(), dummy);
+        fs::remove_file(path.join("previous.txt")).unwrap();
+        fs::remove_file(path.join("example.dpapi")).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
 }

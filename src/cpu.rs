@@ -2,7 +2,10 @@
 //! Nothing here installs a sensor driver, enables Argus AI access, or sends a
 //! privileged-action operation. See Argus's privileged-service documentation.
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -208,27 +211,60 @@ mod rpc {
     }
 }
 pub struct Sampler {
+    enabled: Arc<AtomicBool>,
     data: Arc<Mutex<Option<(Instant, Reading)>>>,
 }
 impl Sampler {
     pub fn new() -> Self {
+        Self::with_argus(true)
+    }
+    pub fn with_argus(enabled: bool) -> Self {
+        let enabled = Arc::new(AtomicBool::new(enabled));
         let data = Arc::new(Mutex::new(None));
         #[cfg(windows)]
         {
-            let shared = Arc::clone(&data);
+            let shared = Arc::downgrade(&data);
+            let permit = Arc::downgrade(&enabled);
             let _ = std::thread::Builder::new()
                 .name("argus-cpu-readonly".into())
                 .spawn(move || loop {
-                    let now = rpc::sample().map(|v| (Instant::now(), v));
-                    if let Ok(mut item) = shared.lock() {
-                        *item = now;
+                    let Some(flag) = permit.upgrade() else {
+                        break;
+                    };
+                    let now = if flag.load(Ordering::Acquire) {
+                        rpc::sample().map(|v| (Instant::now(), v))
+                    } else {
+                        None
+                    };
+                    let Some(slot) = shared.upgrade() else {
+                        break;
+                    };
+                    if let Ok(mut item) = slot.lock() {
+                        *item = if flag.load(Ordering::Acquire) {
+                            now
+                        } else {
+                            None
+                        };
                     }
+                    drop(slot);
+                    drop(flag);
                     std::thread::sleep(Duration::from_secs(5));
                 });
         }
-        Self { data }
+        Self { data, enabled }
+    }
+    pub fn set_allowed(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            if let Ok(mut d) = self.data.lock() {
+                *d = None;
+            }
+        }
     }
     pub fn current(&self) -> Option<Reading> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
         self.data
             .lock()
             .ok()

@@ -87,11 +87,22 @@ impl Config {
         }
     }
     pub fn read_token(&self, config_path: &Path) -> Result<Zeroizing<String>, String> {
-        let token = Zeroizing::new(
-            fs::read_to_string(Self::resolve(config_path, &self.token_file)).map_err(|_| {
+        let file = Self::resolve(config_path, &self.token_file);
+        let raw =
+            Zeroizing::new(fs::read(&file).map_err(|_| {
                 "cannot read token file; check local file and permissions".to_owned()
-            })?,
-        );
+            })?);
+        #[cfg(windows)]
+        let raw = if self
+            .token_file
+            .extension()
+            .is_some_and(|ext| ext == "dpapi")
+        {
+            crate::app_profile::decode_token(&raw)?
+        } else {
+            raw
+        };
+        let token = std::str::from_utf8(&raw).map_err(|_| "invalid token file".to_owned())?;
         let hex = token.trim();
         if hex.len() != 32 || !hex.bytes().all(|x| x.is_ascii_hexdigit()) {
             return Err("token file must contain exactly 32 hexadecimal characters".into());

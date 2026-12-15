@@ -76,6 +76,8 @@ pub struct Status<'a> {
     pub device_error: Option<&'a str>,
     pub control_error: bool,
     pub expires: u64,
+    pub argus_enabled: bool,
+    pub poll_seconds: u64,
 }
 pub struct Panel {
     path: PathBuf,
@@ -134,6 +136,9 @@ pub fn expires(seconds: u64) -> u64 {
         .saturating_add(seconds)
 }
 pub fn demo(path: &Path) -> Result<(), String> {
+    demo_until(path, &crate::Monitor::continuous())
+}
+pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), String> {
     let rules = Config::default().rules();
     let mut policy = Policy::new(rules);
     let mut panel = Panel::new(path);
@@ -143,6 +148,9 @@ pub fn demo(path: &Path) -> Result<(), String> {
         54, 49, 48, 47, 46,
     ];
     for t in demo.into_iter().cycle() {
+        if signal.stopped() {
+            break;
+        }
         panel.update(rules, &mut policy);
         let c = panel.control;
         let auto = policy.sample(if c.paused || c.manual().is_some() {
@@ -158,8 +166,10 @@ pub fn demo(path: &Path) -> Result<(), String> {
             demo: true,
             live: false,
             temp: Some(t),
-            cpu_temp: None,
-            cpu_source: None,
+            cpu_temp: Some(t.saturating_add(7)),
+            cpu_source: Some("Demo"),
+            argus_enabled: false,
+            poll_seconds: 1,
             power: Some(true),
             mode: Some("favorite"),
             level: Some(applied.level()),
@@ -173,7 +183,7 @@ pub fn demo(path: &Path) -> Result<(), String> {
             control_error: panel.invalid,
             expires: expires(4),
         })?;
-        std::thread::sleep(Duration::from_millis(900));
+        signal.wait(Duration::from_millis(1000));
     }
     Ok(())
 }

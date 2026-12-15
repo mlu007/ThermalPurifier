@@ -11,10 +11,9 @@ mod native {
         env, fs,
         io::Read,
         mem::{size_of, zeroed},
-        os::windows::process::CommandExt,
         path::PathBuf,
-        process::{Child, Command, Stdio},
         ptr::{null, null_mut},
+        thread::JoinHandle,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use thermal_purifier::{
@@ -50,12 +49,17 @@ mod native {
     const EXIT: usize = 1002;
     const APPLY: usize = 1011;
     const PAUSE: usize = 1012;
-    const MANUAL: usize = 1013;
+    const GEAR: usize = 1100;
+    const TAB: usize = 1110;
+    const CPU_INPUT: usize = 1114;
+    const RESET: usize = 1115;
+    const START_DEVICE: usize = 1116;
+    const LOGIN: usize = 1117;
     const AUTO: usize = 1014;
     const CLOSE_PANEL: usize = 1015;
     const SAVE_DEVICE: usize = 1016;
     const LEVELS: [u8; 5] = [2, 4, 5, 6, 7];
-    const TEST_LIMIT: Duration = Duration::from_secs(25);
+    const TEST_LIMIT: Duration = Duration::from_secs(40);
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
@@ -80,13 +84,17 @@ mod native {
         thresholds: Thresholds,
         cpu_up: [u8; 4],
     }
-    #[derive(Clone, Deserialize)]
+    #[derive(Clone, Deserialize, PartialEq)]
     struct Status {
         demo: bool,
         live: bool,
         temp: Option<u8>,
         cpu_temp: Option<u8>,
         cpu_source: Option<String>,
+        #[serde(default)]
+        argus_enabled: bool,
+        #[serde(default = "poll_default")]
+        poll_seconds: u64,
         power: Option<bool>,
         mode: Option<String>,
         level: Option<u8>,
@@ -100,6 +108,9 @@ mod native {
         device_error: Option<String>,
         control_error: bool,
     }
+    fn poll_default() -> u64 {
+        10
+    }
     impl Status {
         fn control(&self) -> Control {
             Control {
@@ -112,7 +123,8 @@ mod native {
     }
 
     struct Worker {
-        child: Option<Child>,
+        child: Option<JoinHandle<()>>,
+        signal: thermal_purifier::Monitor,
         panel: PathBuf,
         scratch: Option<PathBuf>,
     }
@@ -123,9 +135,15 @@ mod native {
                 .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
                 .join("ThermalPurifier")
                 .join("panel");
-            if !demo && !test && installed.is_dir() {
+            if !demo
+                && !test
+                && installed.join("status.json").is_file()
+                && installed.join("control.json").is_file()
+                && env::args_os().any(|a| a == "--legacy-service")
+            {
                 return Ok(Self {
                     child: None,
+                    signal: thermal_purifier::Monitor::new(false),
                     panel: installed,
                     scratch: None,
                 });
@@ -133,6 +151,7 @@ mod native {
             let local = app_profile::root()?;
             let mut work = Self {
                 child: None,
+                signal: thermal_purifier::Monitor::new(false),
                 panel: local.join("panel"),
                 scratch: None,
             };
@@ -153,27 +172,34 @@ mod native {
             app_profile::prepare_panel(&work.panel)?;
             // A stale view must not get mistaken for the new worker's status.
             fs::write(work.panel.join("status.json"), b"{}").map_err(|_| "无法刷新状态")?;
-            let exe = env::current_exe().map_err(|_| "找不到应用")?;
-            let mut cmd = Command::new(exe);
-            if demo {
-                cmd.arg("--internal-demo").arg(&work.panel);
-            } else {
-                cmd.arg("--internal-worker").arg(&config);
+            let old_pair = Config::read(&config).is_ok_and(|c| c.live);
+            let allow = !demo && app_profile::uses_argus(&work.panel, old_pair);
+            if !test && !demo && !work.panel.join("cpu-source.txt").exists() {
+                app_profile::set_cpu(&work.panel, allow)?;
             }
+            work.signal.set_cpu(allow);
+            let monitor = work.signal.clone();
+            let target = if demo { work.panel.clone() } else { config };
             work.child = Some(
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x08000000)
-                    .spawn()
-                    .map_err(|_| "无法启动温控后台")?,
+                std::thread::Builder::new()
+                    .name("temperature-monitor".into())
+                    .spawn(move || {
+                        let _ = thermal_purifier::tray_worker(demo, &target, &monitor);
+                    })
+                    .map_err(|_| "无法启动温控线程")?,
             );
             Ok(work)
         }
+        fn wake(&self) {
+            if let Some(h) = &self.child {
+                h.thread().unpark();
+            }
+        }
         fn stop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            self.signal.cancel();
+            self.wake();
+            if let Some(h) = self.child.take() {
+                let _ = h.join();
             }
         }
         fn read(&self) -> Option<Status> {
@@ -190,21 +216,37 @@ mod native {
             let Ok(bytes) = serde_json::to_vec(&c) else {
                 return false;
             };
-            // The installed worker pre-creates the file; keep its existing ACL.
+            if self.child.is_some() {
+                let saved = app_profile::store_control(&self.panel, &bytes);
+                if saved {
+                    self.wake();
+                }
+                return saved;
+            }
+            // The optional old service pre-creates control.json; keep its ACL.
             use std::io::Write;
-            fs::OpenOptions::new()
+            let saved = fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)
                 .open(self.panel.join("control.json"))
                 .and_then(|mut f| f.write_all(&bytes))
-                .is_ok()
+                .is_ok();
+            if saved {
+                self.wake();
+            }
+            saved
         }
     }
     impl Drop for Worker {
         fn drop(&mut self) {
             self.stop();
             if let Some(dir) = &self.scratch {
-                for name in ["panel/status.json", "panel/control.json", "config.toml"] {
+                for name in [
+                    "panel/status.json",
+                    "panel/control.json",
+                    "panel/cpu-source.txt",
+                    "config.toml",
+                ] {
                     let _ = fs::remove_file(dir.join(name));
                 }
                 let _ = fs::remove_dir(dir.join("panel"));
@@ -215,21 +257,18 @@ mod native {
 
     #[derive(Default)]
     struct Controls {
-        conn: HWND,
-        temp: HWND,
-        cpu: HWND,
-        power: HWND,
-        gear: HWND,
-        mode: HWND,
+        tabs: [HWND; 3],
+        levels: [HWND; 5],
+        reset: HWND,
+        allow_cpu: HWND,
+        power_start: HWND,
+        login: HWND,
         fields: [HWND; 4],
         cpu_fields: [HWND; 4],
-        list: HWND,
         apply: HWND,
         pause: HWND,
-        manual: HWND,
         automatic: HWND,
         hint: HWND,
-        detail: HWND,
         ip: HWND,
         token: HWND,
         save_device: HWND,
@@ -251,12 +290,18 @@ mod native {
         body: HFONT,
         title: HFONT,
         stats: HFONT,
-        brush: HBRUSH,
         status: Option<Status>,
         pending: Option<(Control, Instant)>,
         init_fields: bool,
-        history: Vec<i32>,
+        history: Vec<[Option<u8>; 2]>,
+        page: usize,
+        field_bg: HBRUSH,
+        small: HFONT,
+        open_setting: bool,
+        login_setting: LoginStatus,
+        hover: HWND,
         last_stamp: u64,
+        last_sample: u64,
         trial: Option<Trial>,
         did_tray: bool,
         setup: Option<Receiver<Result<(), String>>>,
@@ -266,21 +311,13 @@ mod native {
     fn hex(c: u32) -> u32 {
         ((c >> 16) & 0xff) | (c & 0xff00) | ((c & 0xff) << 16)
     }
-    fn gear_label(n: u8) -> String {
-        match n {
-            2 => "低档 · 最爱 2".into(),
-            4 => "中档 · 最爱 4".into(),
-            5 => "高档 · 最爱 5".into(),
-            6 => "加强档 · 最爱 6".into(),
-            7 => "最高档 · 最爱 7".into(),
-            _ => format!("最爱 {n}"),
-        }
-    }
+    include!("thermal-tray/dashboard.rs");
+    include!("thermal-tray/login.rs");
 
     impl App {
         unsafe fn font(px: i32, weight: i32) -> HFONT {
             CreateFontW(
-                -px,
+                -u(px),
                 0,
                 0,
                 0,
@@ -316,10 +353,10 @@ mod native {
                 a.as_ptr(),
                 b.as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                w,
-                h,
+                u(x),
+                u(y),
+                u(w),
+                u(h),
                 self.hwnd,
                 id as HMENU,
                 GetModuleHandleW(null()),
@@ -330,160 +367,18 @@ mod native {
             }
             ctl
         }
-        unsafe fn label(&self, title: &str, x: i32, y: i32, w: i32, h: i32, font: HFONT) -> HWND {
-            self.put("STATIC", title, x, y, w, h, 0, 0, font)
-        }
-        unsafe fn button(&self, title: &str, x: i32, y: i32, w: i32, id: usize) -> HWND {
-            self.put("BUTTON", title, x, y, w, 32, WS_TABSTOP, id, self.body)
-        }
-        unsafe fn construct(&mut self) {
-            self.body = Self::font(15, 400);
-            self.title = Self::font(26, 700);
-            self.stats = Self::font(30, 700);
-            self.label("温度联动", 22, 15, 240, 40, self.title);
-            self.label(
-                "NVIDIA GPU  /  米家空气净化器 2",
-                22,
-                56,
-                330,
-                22,
+        unsafe fn button(&self, title: &str, x: i32, y: i32, w: i32, h: i32, id: usize) -> HWND {
+            self.put(
+                "BUTTON",
+                title,
+                x,
+                y,
+                w,
+                h,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                id,
                 self.body,
-            );
-            self.ctl.conn = self.label("等待温控后台", 350, 29, 144, 25, self.body);
-            self.label("显卡温度", 35, 99, 160, 20, self.body);
-            self.ctl.temp = self.label("— °C", 35, 117, 174, 38, self.stats);
-            self.ctl.cpu = self.label("CPU — °C", 35, 156, 206, 22, self.body);
-            self.label("净化器状态", 280, 99, 185, 20, self.body);
-            self.ctl.power = self.label("未知", 280, 123, 190, 32, self.title);
-            self.ctl.gear = self.label("—", 280, 156, 190, 22, self.body);
-            self.label("升档温度（°C）", 22, 250, 245, 23, self.body);
-            self.ctl.mode = self.label("等待温度采样", 270, 250, 220, 23, self.body);
-            for (i, n) in [4, 5, 6, 7].into_iter().enumerate() {
-                let x = 75 + 107 * i as i32;
-                self.label(&format!("最爱 {n}"), x, 282, 95, 20, self.body);
-            }
-            for (row, defaults) in [DEFAULT_UP, CPU_UP].into_iter().enumerate() {
-                let y = 306 + 35 * row as i32;
-                self.label(
-                    if row == 0 { "GPU" } else { "CPU" },
-                    22,
-                    y + 4,
-                    48,
-                    20,
-                    self.body,
-                );
-                for (i, value) in defaults.into_iter().enumerate() {
-                    let field = self.put(
-                        "EDIT",
-                        &value.to_string(),
-                        75 + 107 * i as i32,
-                        y,
-                        95,
-                        28,
-                        WS_TABSTOP | WS_BORDER | ES_NUMBER as u32,
-                        1020 + 4 * row + i,
-                        self.body,
-                    );
-                    SendMessageW(field, EM_LIMITTEXT, 3, 0);
-                    if row == 0 {
-                        self.ctl.fields[i] = field;
-                    } else {
-                        self.ctl.cpu_fields[i] = field;
-                    }
-                }
-            }
-            self.ctl.apply = self.button("应用阈值", 22, 382, 110, APPLY);
-            self.ctl.pause = self.button("暂停控制", 142, 382, 110, PAUSE);
-            self.ctl.hint = self.label("", 262, 387, 240, 22, self.body);
-            self.ctl.list = self.put(
-                "COMBOBOX",
-                "",
-                22,
-                430,
-                173,
-                174,
-                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-                1030,
-                self.body,
-            );
-            for n in LEVELS {
-                SendMessageW(
-                    self.ctl.list,
-                    CB_ADDSTRING,
-                    0,
-                    wide(&gear_label(n)).as_ptr() as LPARAM,
-                );
-            }
-            SendMessageW(self.ctl.list, CB_SETCURSEL, 0, 0);
-            self.ctl.manual = self.button("设为手动", 209, 427, 115, MANUAL);
-            self.ctl.automatic = self.button("恢复电脑自动", 338, 427, 160, AUTO);
-            self.ctl.detail = self.label(
-                "关小窗只收进托盘，不会停止联动。",
-                22,
-                480,
-                475,
-                22,
-                self.body,
-            );
-            self.label("设备 IPv4", 22, 516, 175, 20, self.body);
-            self.label("设备令牌（留空沿用）", 185, 516, 180, 20, self.body);
-            self.ctl.ip = self.put(
-                "EDIT",
-                "",
-                22,
-                538,
-                150,
-                27,
-                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-                1040,
-                self.body,
-            );
-            self.ctl.token = self.put(
-                "EDIT",
-                "",
-                185,
-                538,
-                180,
-                27,
-                WS_TABSTOP | WS_BORDER | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32,
-                1041,
-                self.body,
-            );
-            SendMessageW(self.ctl.ip, EM_LIMITTEXT, 15, 0);
-            SendMessageW(self.ctl.token, EM_LIMITTEXT, 32, 0);
-            self.ctl.save_device = self.button("验证并保存", 378, 535, 120, SAVE_DEVICE);
-            self.ctl.device_hint = self.label("", 22, 574, 477, 42, self.body);
-            if let Some(cfg) = self.config.as_ref() {
-                if let Ok(settings) = Config::read(cfg) {
-                    Self::text(self.ctl.ip, &settings.ip);
-                    let saved = settings.live && settings.read_token(cfg).is_ok();
-                    Self::text(
-                        self.ctl.device_hint,
-                        if saved {
-                            "已保存配对。只有设备地址变了才需要修改。"
-                        } else {
-                            "尚未配对。在本机填地址和设备令牌即可。"
-                        },
-                    );
-                } else {
-                    Self::text(self.ctl.device_hint, "首次配对请在本机填地址和设备令牌。");
-                }
-            } else {
-                EnableWindow(self.ctl.ip, 0);
-                EnableWindow(self.ctl.token, 0);
-                EnableWindow(self.ctl.save_device, 0);
-            }
-            self.buttons(false);
-        }
-        unsafe fn buttons(&self, enabled: bool) {
-            for h in [
-                self.ctl.apply,
-                self.ctl.pause,
-                self.ctl.manual,
-                self.ctl.automatic,
-            ] {
-                EnableWindow(h, enabled as i32);
-            }
+            )
         }
         unsafe fn text(h: HWND, s: &str) {
             if h.is_null() {
@@ -512,10 +407,16 @@ mod native {
             let b = Self::edit(self.ctl.token, &mut *secret);
             let ip = String::from_utf16_lossy(&addr[..a]);
             let token = Zeroizing::new(String::from_utf16_lossy(&secret[..b]));
-            Self::text(self.ctl.token, "");
+            SetWindowTextW(self.ctl.token, wide("").as_ptr());
+            SendMessageW(
+                self.ctl.token,
+                windows_sys::Win32::UI::Controls::EM_EMPTYUNDOBUFFER,
+                0,
+                0,
+            );
             let (tx, rx) = mpsc::channel();
             self.setup = Some(rx);
-            EnableWindow(self.ctl.save_device, 0);
+            self.buttons();
             Self::text(self.ctl.device_hint, "正在用局域网只读验证设备…");
             std::thread::spawn(move || {
                 let _ = tx.send(app_profile::save_device(&path, &ip, &token));
@@ -531,7 +432,7 @@ mod native {
                 Err(TryRecvError::Disconnected) => Err("验证未完成；旧配对未更改。".into()),
             };
             self.setup = None;
-            EnableWindow(self.ctl.save_device, 1);
+            self.buttons();
             match result {
                 Ok(()) => {
                     self.worker.stop();
@@ -540,6 +441,7 @@ mod native {
                             self.worker = worker;
                             self.status = None;
                             self.pending = None;
+                            self.load_settings();
                             Self::text(self.ctl.device_hint, "配对已保存；下次打开会自动使用。");
                         }
                         Err(_) => Self::text(
@@ -550,8 +452,12 @@ mod native {
                 }
                 Err(e) => Self::text(self.ctl.device_hint, &format!("验证未通过：{e}")),
             }
+            self.repaint();
         }
         unsafe fn command(&mut self, id: usize) {
+            if self.page_command(id) {
+                return;
+            }
             if id == OPEN {
                 self.show();
                 return;
@@ -606,12 +512,8 @@ mod native {
                 PAUSE => {
                     request.paused = !request.paused;
                 }
-                MANUAL => {
-                    let selected = SendMessageW(self.ctl.list, CB_GETCURSEL, 0, 0);
-                    let Some(level) = LEVELS.get(selected as usize) else {
-                        return;
-                    };
-                    request.manual_level = Some(*level);
+                id if (GEAR..GEAR + 5).contains(&id) => {
+                    request.manual_level = Some(LEVELS[id - GEAR]);
                     request.paused = false;
                 }
                 AUTO => {
@@ -634,181 +536,7 @@ mod native {
         }
         unsafe fn refresh(&mut self) {
             self.finish_setup();
-            let Some(s) = self.worker.read() else {
-                self.status = None;
-                Self::text(self.ctl.conn, "等待温控后台");
-                Self::text(self.ctl.temp, "— °C");
-                Self::text(self.ctl.cpu, "CPU — °C");
-                Self::text(self.ctl.power, "未知");
-                Self::text(self.ctl.gear, "—");
-                self.buttons(false);
-                return;
-            };
-            self.buttons(true);
-            if !self.init_fields {
-                for (h, n) in self.ctl.fields.into_iter().zip(s.thresholds.up) {
-                    Self::text(h, &n.to_string());
-                }
-                for (h, n) in self.ctl.cpu_fields.into_iter().zip(s.cpu_up) {
-                    Self::text(h, &n.to_string());
-                }
-                if let Some(i) = s
-                    .manual_level
-                    .and_then(|n| LEVELS.iter().position(|v| *v == n))
-                {
-                    SendMessageW(self.ctl.list, CB_SETCURSEL, i, 0);
-                }
-                self.init_fields = true;
-            }
-            Self::text(
-                self.ctl.conn,
-                if s.demo {
-                    "演示数据"
-                } else if !s.live {
-                    "本机温度 · 未配对"
-                } else if s.power.is_none() {
-                    "离线 · 保留配对"
-                } else {
-                    "局域网已连接"
-                },
-            );
-            Self::text(
-                self.ctl.temp,
-                &s.temp.map(|n| format!("{n} °C")).unwrap_or("— °C".into()),
-            );
-            Self::text(
-                self.ctl.cpu,
-                &match s.cpu_temp {
-                    Some(t) if s.cpu_source.as_deref() == Some("Argus") => {
-                        format!("CPU {t} °C · Argus")
-                    }
-                    Some(t) => format!("CPU {t} °C"),
-                    None => "CPU 暂不可读".into(),
-                },
-            );
-            Self::text(
-                self.ctl.power,
-                match s.power {
-                    Some(true) => "已开启",
-                    Some(false) => "已关闭",
-                    None => "未知",
-                },
-            );
-            let gear = match (s.power, s.mode.as_deref(), s.level) {
-                (Some(true), Some("favorite"), Some(v)) => gear_label(v),
-                (Some(true), Some("auto"), _) => "净化器自身自动".into(),
-                (Some(true), Some("silent"), _) => "净化器睡眠模式".into(),
-                (Some(true), _, _) => "设备当前模式".into(),
-                _ => "—".into(),
-            };
-            Self::text(self.ctl.gear, &gear);
-            let new_mode = if s.paused {
-                "已暂停 · 不改档".into()
-            } else if let Some(n) = s.manual_level {
-                format!("手动固定 · 最爱 {n}")
-            } else {
-                format!("电脑自动 · 目标最爱 {}", s.target_level)
-            };
-            Self::text(self.ctl.mode, &new_mode);
-            Self::text(
-                self.ctl.pause,
-                if s.paused {
-                    "继续控制"
-                } else {
-                    "暂停控制"
-                },
-            );
-            if let Some((c, started)) = self.pending {
-                if c == s.control() {
-                    self.pending = None;
-                    let msg = if s.paused {
-                        "已暂停"
-                    } else if s.live && s.power == Some(true) && s.level == Some(s.target_level) {
-                        "已回读"
-                    } else {
-                        "设置已应用"
-                    };
-                    Self::text(self.ctl.hint, msg);
-                } else if started.elapsed() > Duration::from_secs(45) {
-                    Self::text(self.ctl.hint, "后台尚未确认");
-                    self.pending = None;
-                }
-            }
-            let detail = s.device_error.as_deref().unwrap_or_else(|| {
-                if s.sensor_error.is_some() {
-                    "温度暂不可读；自动档保持，仍可手动选档。"
-                } else if s.control_error {
-                    "配置无效，仍使用上次有效设置。"
-                } else if !s.live && !s.demo {
-                    "尚未配对：需要时从项目里打开 Pair-Device.cmd。"
-                } else {
-                    "CPU 75/85/95/100°C → 4/5/6/7 档；自动取较高档。"
-                }
-            });
-            Self::text(self.ctl.detail, detail);
-            if self.last_stamp != s.expires {
-                self.last_stamp = s.expires;
-                if let Some(t) = s.temp {
-                    if self.history.len() >= 30 {
-                        self.history.remove(0);
-                    }
-                    self.history.push(t as i32);
-                }
-                let chart = RECT {
-                    left: 23,
-                    top: 193,
-                    right: 498,
-                    bottom: 237,
-                };
-                InvalidateRect(self.hwnd, &chart, 0);
-            }
-            self.status = Some(s);
-        }
-        unsafe fn draw(&self) {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let dc = BeginPaint(self.hwnd, &mut ps);
-            FillRect(dc, &ps.rcPaint, self.brush);
-            let tile = CreateSolidBrush(hex(0xdcebee));
-            for r in [
-                RECT {
-                    left: 22,
-                    top: 87,
-                    right: 247,
-                    bottom: 182,
-                },
-                RECT {
-                    left: 263,
-                    top: 87,
-                    right: 498,
-                    bottom: 182,
-                },
-                RECT {
-                    left: 23,
-                    top: 193,
-                    right: 498,
-                    bottom: 237,
-                },
-            ] {
-                FillRect(dc, &r, tile);
-            }
-            DeleteObject(tile);
-            let n = self.history.len();
-            if n > 1 {
-                let pen = CreatePen(0, 2, hex(0x087c72));
-                let old = SelectObject(dc, pen);
-                for (i, t) in self.history.iter().enumerate() {
-                    let x = 35 + (i * 451 / (n - 1)) as i32;
-                    let y = 230 - (t.clamp(&30, &100) - 30) * 30 / 70;
-                    if i == 0 {
-                        MoveToEx(dc, x, y, null_mut());
-                    } else {
-                        LineTo(dc, x, y);
-                    }
-                }
-                SelectObject(dc, old);
-                DeleteObject(pen);
-            }
-            EndPaint(self.hwnd, &ps);
+            self.refresh_view();
         }
         unsafe fn tray(&mut self, op: u32) {
             let mut d: NOTIFYICONDATAW = zeroed();
@@ -818,7 +546,11 @@ mod native {
             d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
             d.hIcon = self.icon;
             d.uCallbackMessage = TRAY_MSG;
-            let title = wide("温度联动 · 米家净化器 2");
+            let title = wide(if self.worker.scratch.is_some() {
+                "ThermalPurifier · 隔离预览"
+            } else {
+                "ThermalPurifier · 温控散热"
+            });
             d.szTip[..title.len()].copy_from_slice(&title);
             let ok = Shell_NotifyIconW(op, &d) != 0;
             if op == NIM_ADD {
@@ -868,14 +600,20 @@ mod native {
                     if let Some(t) = s.cpu_temp {
                         r.out.push(format!("REAL_CPU_C={t}"));
                     }
+                    if !s.argus_enabled && s.cpu_temp.is_none() {
+                        r.out.push("INDEPENDENT_GPU=PASS".into());
+                    }
+                    if env::args_os().any(|v| v == "--argus") {
+                        self.worker.signal.set_cpu(true);
+                        self.worker.wake();
+                    }
                     Self::text(self.ctl.fields[0], "54");
                     Self::text(self.ctl.cpu_fields[0], "74");
                     APPLY
                 }
                 1 if s.thresholds.up[0] == 54 && s.cpu_up == [74, 85, 95, 100] => {
                     r.out.push("GPU_CPU_THRESHOLDS=PASS".into());
-                    SendMessageW(self.ctl.list, CB_SETCURSEL, 3, 0);
-                    MANUAL
+                    GEAR + 3
                 }
                 2 if s.manual_level == Some(6) && s.target_level == 6 => {
                     r.out.push("MANUAL_6=PASS".into());
@@ -900,6 +638,32 @@ mod native {
                 }
                 6 if IsWindowVisible(self.hwnd) != 0 => {
                     r.out.push("REOPENED=PASS".into());
+                    TAB
+                }
+                7 if !self.worker.signal.permits_cpu() => TAB + 2,
+                7 if s.argus_enabled
+                    && (s.cpu_temp.is_some() || r.start.elapsed().as_secs() > 12) =>
+                {
+                    r.out.push(format!(
+                        "OPTIONAL_CPU={}",
+                        s.cpu_temp
+                            .map_or_else(|| "NOT_AVAILABLE".into(), |v| v.to_string())
+                    ));
+                    self.worker.signal.set_cpu(false);
+                    self.worker.wake();
+                    TAB + 2
+                }
+                8 if !s.argus_enabled && s.cpu_temp.is_none() && self.page == 2 => {
+                    r.out.push("DISABLE_CPU=PASS".into());
+                    r.out.push("DEVICE_TAB=PASS".into());
+                    TAB + 1
+                }
+                9 if self.page == 1 => {
+                    r.out.push("POLICY_TAB=PASS".into());
+                    TAB
+                }
+                10 if self.page == 0 => {
+                    r.out.push("DASHBOARD_TAB=PASS".into());
                     r.ok = self.did_tray;
                     EXIT
                 }
@@ -949,18 +713,25 @@ mod native {
                         a.hwnd = hwnd;
                         a.construct();
                         a.tray(NIM_ADD);
-                        SetTimer(hwnd, 1, 700, None);
+                        SetTimer(hwnd, 1, 200, None);
                         return 0;
                     }
                     WM_TIMER => {
-                        if IsWindowVisible(hwnd) != 0 || a.trial.is_some() {
+                        if IsWindowVisible(hwnd) != 0
+                            || a.trial.is_some()
+                            || a.setup.is_some()
+                            || sync_now() >= a.last_stamp.saturating_add(10)
+                        {
                             a.refresh();
                         }
                         a.trial();
                         return 0;
                     }
                     WM_COMMAND => {
-                        a.command(w & 0xffff);
+                        if w >> 16 == 0 {
+                            a.command(w & 0xffff);
+                            a.repaint();
+                        }
                         return 0;
                     }
                     SHOW_MSG => {
@@ -975,20 +746,27 @@ mod native {
                         }
                         return 0;
                     }
-                    WM_CTLCOLORSTATIC => {
-                        SetBkMode(w as _, TRANSPARENT as i32);
-                        SetTextColor(w as _, hex(0x16323c));
-                        return a.brush as LRESULT;
+                    WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                        SetBkColor(w as _, hex(EDIT_BG));
+                        SetTextColor(w as _, hex(TEXT));
+                        return a.field_bg as LRESULT;
                     }
+                    WM_DRAWITEM if l != 0 => {
+                        a.draw_button(&*(l as *const DRAWITEMSTRUCT));
+                        return 1;
+                    }
+                    WM_ERASEBKGND => return 1,
                     WM_PAINT => {
                         a.draw();
                         return 0;
                     }
                     WM_SIZE if w == SIZE_MINIMIZED as usize && a.did_tray => {
+                        a.clear_secret();
                         ShowWindow(hwnd, SW_HIDE);
                         return 0;
                     }
                     WM_CLOSE if a.did_tray => {
+                        a.clear_secret();
                         ShowWindow(hwnd, SW_HIDE);
                         return 0;
                     }
@@ -1023,7 +801,10 @@ mod native {
         let test = test_path.is_some();
         let headless = option.as_deref().is_some_and(|v| v == "--hidden");
         unsafe {
-            let class = wide(if test {
+            initialize_scale();
+            let class = wide(if demo {
+                "ThermalPurifierRustTray.Demo"
+            } else if test {
                 "ThermalPurifierRustTray.Test"
             } else {
                 CLASS
@@ -1031,7 +812,9 @@ mod native {
             let mutex = CreateMutexW(
                 null(),
                 1,
-                wide(if test {
+                wide(if demo {
+                    r"Local\ThermalRustTrayDemo.V1"
+                } else if test {
                     r"Local\ThermalRustTrayTest.V1"
                 } else {
                     r"Local\ThermalRustTray.V1"
@@ -1086,7 +869,7 @@ mod native {
             } else {
                 custom_icon
             };
-            let brush = CreateSolidBrush(hex(0xf1f6f7));
+            let brush = CreateSolidBrush(hex(BG));
             let rmsg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             let state = Box::new(RefCell::new(App {
                 hwnd: wnull(),
@@ -1097,12 +880,18 @@ mod native {
                 body: null_mut(),
                 title: null_mut(),
                 stats: null_mut(),
-                brush,
                 status: None,
                 pending: None,
                 init_fields: false,
                 history: Vec::new(),
+                page: 0,
+                field_bg: CreateSolidBrush(hex(EDIT_BG)),
+                small: null_mut(),
+                open_setting: false,
+                login_setting: LoginStatus::Off,
+                hover: null_mut(),
                 last_stamp: 0,
+                last_sample: 0,
                 did_tray: false,
                 config,
                 setup: None,
@@ -1125,18 +914,23 @@ mod native {
             if RegisterClassW(&wc) == 0 {
                 return Err("无法注册原生窗体".into());
             }
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let mut bounds = RECT {
                 left: 0,
                 top: 0,
-                right: 520,
-                bottom: 624,
+                right: u(W),
+                bottom: u(H),
             };
             AdjustWindowRectEx(&mut bounds, style, 0, 0);
             let h = CreateWindowExW(
                 0,
                 class.as_ptr(),
-                wide("温度联动 · 米家净化器 2").as_ptr(),
+                wide(if demo {
+                    "ThermalPurifier · 演示"
+                } else {
+                    "ThermalPurifier"
+                })
+                .as_ptr(),
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -1150,6 +944,7 @@ mod native {
             if h.is_null() {
                 return Err("无法创建原生窗体".into());
             }
+            dark_caption(h);
             if !headless || test || !state.borrow().did_tray {
                 ShowWindow(h, SW_SHOW);
                 UpdateWindow(h);
@@ -1166,7 +961,7 @@ mod native {
             if a.did_tray {
                 a.tray(NIM_DELETE);
             }
-            for font in [a.body, a.title, a.stats] {
+            for font in [a.body, a.title, a.stats, a.small, a.field_bg] {
                 if !font.is_null() {
                     DeleteObject(font);
                 }
@@ -1196,19 +991,6 @@ mod native {
 
 #[cfg(windows)]
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    if let Some(mode) = args
-        .next()
-        .filter(|a| a == "--internal-worker" || a == "--internal-demo")
-    {
-        let Some(path) = args.next().map(std::path::PathBuf::from) else {
-            std::process::exit(2);
-        };
-        if thermal_purifier::tray_worker(&mode.to_string_lossy(), &path).is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
     if let Err(e) = native::start() {
         if std::env::args_os().any(|value| value == "--self-test") {
             std::process::exit(2);

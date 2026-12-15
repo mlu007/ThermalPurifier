@@ -15,11 +15,15 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "thermal-purifier 0.5.1 — Xiaomi Air Purifier 2 / NVIDIA GPU
+const HELP: &str = "thermal-purifier 0.6.0 — Xiaomi Air Purifier 2 / NVIDIA GPU
   thermal-purifier simulate [45,70,70,70,82,82,82,...]
   thermal-purifier validate --config config.toml
   thermal-purifier probe --config config.toml
@@ -125,15 +129,50 @@ fn simulate_cpu(samples: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cancellation belongs to one monitor generation. A stopped monitor cannot
+/// send subsequent commands after re-pairing or during Windows shutdown.
+#[derive(Clone)]
+pub struct Monitor {
+    stop: Arc<AtomicBool>,
+    pub allow_argus: Arc<AtomicBool>,
+}
+impl Monitor {
+    pub fn new(cpu_on: bool) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            allow_argus: Arc::new(AtomicBool::new(cpu_on)),
+        }
+    }
+    fn continuous() -> Self {
+        Self::new(true)
+    }
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    pub fn permits_cpu(&self) -> bool {
+        self.allow_argus.load(Ordering::Acquire)
+    }
+    pub fn set_cpu(&self, enable: bool) {
+        self.allow_argus.store(enable, Ordering::Release);
+    }
+    fn wait(&self, d: Duration) {
+        if !self.stopped() {
+            thread::park_timeout(d)
+        }
+    }
+}
 #[cfg(windows)]
-pub fn tray_worker(mode: &str, path: &Path) -> Result<(), String> {
-    if mode == "--internal-demo" {
-        return panel::demo(path);
+pub fn tray_worker(demo: bool, path: &Path, monitor: &Monitor) -> Result<(), String> {
+    if demo {
+        return panel::demo_until(path, monitor);
     }
     let loaded = Config::read(path);
     if let Ok(cfg) = loaded {
         if let Ok(lan) = make_lan(&cfg, path) {
-            return run(&cfg, path, lan, true);
+            return run_until(&cfg, path, lan, true, monitor);
         }
     }
     // An absent/incomplete profile must not open a setup prompt or recreate credentials.
@@ -141,7 +180,7 @@ pub fn tray_worker(mode: &str, path: &Path) -> Result<(), String> {
         open_on_start: false,
         ..Config::default()
     };
-    run(&cfg, path, None, true)
+    run_until(&cfg, path, None, true, monitor)
 }
 
 /// Windows uses these flags for updates/Restart Manager, forced shutdown, and logoff.
@@ -262,11 +301,24 @@ fn label(band: Band) -> String {
 }
 
 fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<(), String> {
+    run_until(cfg, path, lan, with_panel, &Monitor::continuous())
+}
+fn run_until(
+    cfg: &Config,
+    path: &Path,
+    mut lan: Option<Lan>,
+    with_panel: bool,
+    monitor: &Monitor,
+) -> Result<(), String> {
+    if let Some(ref mut appliance) = lan {
+        appliance.cancel_on(monitor.stop.clone());
+    }
+    let mut gpu = sensor::Gpu::default();
     let mut log = Log::new(cfg, path)?;
     let delay = Duration::from_secs(cfg.poll_seconds);
     let mut state = Policy::new(cfg.rules());
     let rules = cfg.rules();
-    let cpu_input = cpu::Sampler::new();
+    let cpu_input = cpu::Sampler::with_argus(monitor.permits_cpu());
     let mut cpu_policy = CpuPolicy::new(rules.up_samples, rules.down_samples);
     let mut cpu_error = None;
     let mut gpu_missing = 0u8;
@@ -287,7 +339,9 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
         log.line("dry-run: would power on at startup");
     }
 
-    loop {
+    while !monitor.stopped() {
+        let allow_argus = monitor.permits_cpu();
+        cpu_input.set_allowed(allow_argus);
         if let Some(panel) = &mut dashboard {
             panel.update(rules, &mut state);
         }
@@ -305,7 +359,7 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
             }
         }
 
-        let reading = sensor::read(cfg.gpu_index);
+        let reading = gpu.read(cfg.gpu_index);
         condition(
             &mut sensor_error,
             reading.as_ref().err().cloned(),
@@ -316,8 +370,7 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
         let package = cpu_input.current();
         condition(
             &mut cpu_error,
-            package
-                .is_none()
+            (allow_argus && package.is_none())
                 .then(|| "CPU package temperature unavailable from Argus".to_owned()),
             &mut log,
             "CPU",
@@ -331,7 +384,10 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
         } else {
             gpu_missing.saturating_add(1)
         };
-        let cpu_auto = if frozen {
+        let cpu_auto = if !allow_argus {
+            cpu_policy = CpuPolicy::new(rules.up_samples, rules.down_samples);
+            None
+        } else if frozen {
             cpu_policy.reset_filter();
             cpu_policy.selected()
         } else {
@@ -369,11 +425,16 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
                 }
             }
         }
+        if monitor.stopped() {
+            break;
+        }
         if let Some(p) = &dashboard {
             let device_status = lan.as_ref().map(Lan::snapshot).transpose();
             let snapshot = device_status.as_ref().ok().and_then(|s| *s);
             let status = panel::Status {
                 demo: false,
+                argus_enabled: allow_argus,
+                poll_seconds: cfg.poll_seconds,
                 live: lan.is_some(),
                 temp: temperature,
                 cpu_temp: cpu_t,
@@ -397,6 +458,7 @@ fn run(cfg: &Config, path: &Path, lan: Option<Lan>, with_panel: bool) -> Result<
             };
             condition(&mut panel_error, p.publish(status).err(), &mut log, "panel");
         }
-        thread::sleep(delay);
+        monitor.wait(delay);
     }
+    Ok(())
 }
