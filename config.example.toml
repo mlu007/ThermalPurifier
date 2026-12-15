@@ -1,0 +1,19 @@
+# Live control is disabled until you enable it on your own LAN.
+live = false
+ip = "192.168.1.20"
+token_file = "token.txt"
+log_file = "thermal-purifier.log"
+gpu_index = 0
+open_on_start = true
+poll_seconds = 10
+
+# Rise after 3 consecutive samples; fall after 9.
+medium_up = 65
+high_up = 78
+medium_down = 60
+high_down = 73
+up_samples = 3
+down_samples = 9
+# These are starting values. Verify your purifier's favorite levels.
+medium_level = 6
+high_level = 11

@@ -1,0 +1,17 @@
+/target/
+/config.toml
+/token.txt
+/token-*.txt
+/.miio*
+/panel/
+/dist/
+/release/
+/promo/
+*.pending
+*.bak
+*.log
+*.exe
+*.zip
+*.mp4
+.env
+.env.*
