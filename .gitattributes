@@ -1,0 +1,2 @@
+# Exclude bundled third-party notices and artifacts from language statistics.
+third-party-licenses/** linguist-vendored
