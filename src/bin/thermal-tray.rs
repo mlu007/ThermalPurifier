@@ -41,6 +41,9 @@ mod native {
         },
     };
     use zeroize::Zeroizing;
+    mod sensor_setup {
+        include!("thermal-tray/setup.rs");
+    }
 
     const CLASS: &str = "ThermalPurifierRustTray.V1";
     const SHOW_MSG: u32 = WM_APP + 1;
@@ -58,8 +61,10 @@ mod native {
     const AUTO: usize = 1014;
     const CLOSE_PANEL: usize = 1015;
     const SAVE_DEVICE: usize = 1016;
+    const PAIR_HELP: usize = 1017;
+    const SENSOR_HELP: usize = 1018;
     const LEVELS: [u8; 5] = [2, 4, 5, 6, 7];
-    const TEST_LIMIT: Duration = Duration::from_secs(40);
+    const TEST_LIMIT: Duration = Duration::from_secs(65);
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
@@ -83,6 +88,10 @@ mod native {
         manual_level: Option<u8>,
         thresholds: Thresholds,
         cpu_up: [u8; 4],
+        #[serde(default = "default_fan_max")]
+        fan_max: u8,
+        #[serde(default = "poll_default")]
+        poll_seconds: u64,
     }
     #[derive(Clone, Deserialize, PartialEq)]
     struct Status {
@@ -103,10 +112,15 @@ mod native {
         paused: bool,
         thresholds: Thresholds,
         cpu_up: [u8; 4],
+        #[serde(default = "default_fan_max")]
+        fan_max: u8,
         expires: u64,
         sensor_error: Option<String>,
         device_error: Option<String>,
         control_error: bool,
+    }
+    fn default_fan_max() -> u8 {
+        7
     }
     fn poll_default() -> u64 {
         10
@@ -118,6 +132,8 @@ mod native {
                 manual_level: self.manual_level,
                 thresholds: self.thresholds,
                 cpu_up: self.cpu_up,
+                fan_max: self.fan_max,
+                poll_seconds: self.poll_seconds,
             }
         }
     }
@@ -173,7 +189,7 @@ mod native {
             // A stale view must not get mistaken for the new worker's status.
             fs::write(work.panel.join("status.json"), b"{}").map_err(|_| "无法刷新状态")?;
             let old_pair = Config::read(&config).is_ok_and(|c| c.live);
-            let allow = !demo && app_profile::uses_argus(&work.panel, old_pair);
+            let allow = !demo && app_profile::cpu_enabled(&work.panel, !test || old_pair);
             if !test && !demo && !work.panel.join("cpu-source.txt").exists() {
                 app_profile::set_cpu(&work.panel, allow)?;
             }
@@ -261,6 +277,8 @@ mod native {
         levels: [HWND; 5],
         reset: HWND,
         allow_cpu: HWND,
+        fan_max: HWND,
+        sampling: HWND,
         power_start: HWND,
         login: HWND,
         fields: [HWND; 4],
@@ -273,6 +291,8 @@ mod native {
         token: HWND,
         save_device: HWND,
         device_hint: HWND,
+        pair_help: HWND,
+        sensor_help: HWND,
     }
     struct Trial {
         path: PathBuf,
@@ -508,12 +528,37 @@ mod native {
                     };
                     request.thresholds = Thresholds { up };
                     request.cpu_up = cpu_up;
+                    let Ok(max) = get_label(self.ctl.fan_max).trim().parse::<u8>() else {
+                        Self::text(self.ctl.hint, "请输入 7 至 17 的风量上限。");
+                        return;
+                    };
+                    if !(7..=17).contains(&max) {
+                        Self::text(self.ctl.hint, "风量上限必须为 7 至 17。");
+                        return;
+                    }
+                    request.fan_max = max;
+                    let Ok(seconds) = get_label(self.ctl.sampling).trim().parse::<u64>() else {
+                        Self::text(self.ctl.hint, "请输入 5 至 300 秒采样间隔。");
+                        return;
+                    };
+                    if !(5..=300).contains(&seconds) {
+                        Self::text(self.ctl.hint, "采样间隔必须在 5 至 300 秒。");
+                        return;
+                    }
+                    request.poll_seconds = seconds;
+                    if request.manual_level.is_some_and(|n| n > max) {
+                        request.manual_level = None;
+                    }
                 }
                 PAUSE => {
                     request.paused = !request.paused;
                 }
                 id if (GEAR..GEAR + 5).contains(&id) => {
-                    request.manual_level = Some(LEVELS[id - GEAR]);
+                    request.manual_level = Some(if id == GEAR + 4 {
+                        request.fan_max
+                    } else {
+                        LEVELS[id - GEAR]
+                    });
                     request.paused = false;
                 }
                 AUTO => {
@@ -603,20 +648,30 @@ mod native {
                     if !s.argus_enabled && s.cpu_temp.is_none() {
                         r.out.push("INDEPENDENT_GPU=PASS".into());
                     }
-                    if env::args_os().any(|v| v == "--argus") {
+                    if env::args_os().any(|v| v == "--cpu") {
                         self.worker.signal.set_cpu(true);
                         self.worker.wake();
                     }
                     Self::text(self.ctl.fields[0], "54");
                     Self::text(self.ctl.cpu_fields[0], "74");
+                    if s.fan_max != 7 {
+                        return;
+                    }
+                    Self::text(self.ctl.fan_max, "12");
+                    Self::text(self.ctl.sampling, "5");
                     APPLY
                 }
-                1 if s.thresholds.up[0] == 54 && s.cpu_up == [74, 85, 95, 100] => {
+                1 if s.thresholds.up[0] == 54
+                    && s.cpu_up == [74, 85, 95, 100]
+                    && s.fan_max == 12
+                    && s.poll_seconds == 5 =>
+                {
                     r.out.push("GPU_CPU_THRESHOLDS=PASS".into());
-                    GEAR + 3
+                    GEAR + 4
                 }
-                2 if s.manual_level == Some(6) && s.target_level == 6 => {
-                    r.out.push("MANUAL_6=PASS".into());
+                2 if s.manual_level == Some(12) && s.target_level == 12 => {
+                    r.out.push("FAN_MAX_7_TO_12=PASS".into());
+                    r.out.push("SAMPLE_INTERVAL_5_SEC=PASS".into());
                     AUTO
                 }
                 3 if s.manual_level.is_none() => {
@@ -783,6 +838,24 @@ mod native {
     pub fn start() -> Result<(), String> {
         let mut args = env::args_os().skip(1);
         let option = args.next();
+        if option.as_deref().is_some_and(|v| v == "--cpu-service") {
+            return thermal_purifier::run_sensor_service();
+        }
+        if option
+            .as_deref()
+            .is_some_and(|v| v == "--install-cpu-driver")
+        {
+            let result = sensor_setup::install()?;
+            unsafe {
+                MessageBoxW(
+                    null_mut(),
+                    wide(result).as_ptr(),
+                    wide("CPU 温度").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return Ok(());
+        }
         if option.as_deref().is_some_and(|v| v == "--quit") {
             unsafe {
                 let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());

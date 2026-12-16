@@ -19,7 +19,7 @@ impl App {
                 self.body,
                 SOFT,
                 rect(x, 131, 97, 32),
-                &format!("最爱 {} 档", LEVELS[1 + i as usize]),
+                &format!("最爱 {} 档", if i == 3 { self.status.as_ref().map_or(7, |s| s.fan_max) } else { LEVELS[1 + i as usize] }),
                 gd::DT_CENTER,
             );
             for y in [181, 239] {
@@ -42,7 +42,7 @@ impl App {
         for (i, t) in [
             "从最爱 2 档开始。CPU 与 GPU 分别判断，采用需要更大风量的一档。",
             "持续升温才升档，降温后延迟回落，减少反复切换。手动选档优先于自动。",
-            "CPU 扩展关闭时只看 GPU 温度。两者都不可用时，不自动改变风量。",
+
         ]
         .iter()
         .enumerate()
@@ -51,17 +51,21 @@ impl App {
                 dc,
                 self.small,
                 SOFT,
-                rect(41, 358 + i as i32 * 25, 672, 24),
+                rect(41, 354 + i as i32 * 24, 672, 24),
                 t,
                 0,
             );
         }
+        label(dc, self.small, SOFT, rect(41, 414, 159, 34), "最爱上限（7–17，默认 7）", 0);
+        rounded(dc, &rect(198, 415, 71, 34), 7, EDIT_BG, 0x484C54);
+        label(dc, self.small, SOFT, rect(324, 414, 193, 34), "采样间隔（5–300 秒）", 0);
+        rounded(dc, &rect(518, 415, 81, 34), 7, EDIT_BG, 0x484C54);
         let hint = get_label(self.ctl.hint);
         label(
             dc,
             self.small,
             if hint == "已应用" { FAN } else { ALERT },
-            rect(41, 450, 405, 38),
+            rect(41, 462, 405, 29),
             &hint,
             0,
         );
@@ -80,7 +84,7 @@ impl App {
             dc,
             self.small,
             SOFT,
-            rect(299, 82, 411, 35),
+            rect(270, 82, 312, 35),
             "局域网配对   ·   先只读验证，再保存",
             gd::DT_RIGHT,
         );
@@ -125,8 +129,8 @@ impl App {
                 "需要先配对；联动已暂停时不会自动开机。",
             ),
             (
-                "CPU 温度扩展 · Argus",
-                "只读取已授权的 CPU Package。关闭后无需安装 Argus。",
+                "CPU 温度监控",
+                "只读封装温度；首次点击右侧安装并授权。",
             ),
             (
                 "系统关机联动",
@@ -137,8 +141,8 @@ impl App {
         .enumerate()
         {
             let y = 256 + idx as i32 * 62;
-            label(dc, self.body, TEXT, rect(41, y, 510, 26), name, 0);
-            label(dc, self.small, SOFT, rect(41, y + 25, 512, 25), hint, 0);
+            label(dc, self.body, TEXT, rect(41, y, 405, 26), name, 0);
+            label(dc, self.small, SOFT, rect(41, y + 25, if idx == 2 { 405 } else { 512 }, 25), hint, 0);
             if idx < 3 {
                 segment(dc, (41, y + 58), (711, y + 58), 1, EDGE);
             }

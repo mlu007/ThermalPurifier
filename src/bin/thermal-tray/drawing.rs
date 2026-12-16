@@ -41,7 +41,7 @@ impl App {
         let pressed = d.itemState & ODS_SELECTED != 0;
         let focus = d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0;
         let name = match id {
-            id if (GEAR..GEAR + 5).contains(&id) => LEVELS[id - GEAR].to_string(),
+            id if (GEAR..GEAR + 4).contains(&id) => LEVELS[id - GEAR].to_string(),
             SAVE_DEVICE => "验证并保存".to_string(),
             _ => get_label(h),
         };
@@ -93,7 +93,7 @@ impl App {
             AUTO => s.is_some_and(|x| x.manual_level.is_none() && !x.paused),
             PAUSE => s.is_some_and(|x| x.paused),
             id if (GEAR..GEAR + 5).contains(&id) => {
-                s.is_some_and(|x| x.manual_level == Some(LEVELS[id - GEAR]) && !x.paused)
+                s.is_some_and(|x| x.manual_level == Some(if id == GEAR + 4 { x.fan_max } else { LEVELS[id - GEAR] }) && !x.paused)
             }
             CPU_INPUT => self.worker.signal.permits_cpu(),
             START_DEVICE => self.open_setting,
@@ -210,7 +210,7 @@ impl App {
                 "暂无可靠温度。自动调档已等待，仍可手动选档。"
             }
             Some(v) if v.sensor_error.is_some() => {
-                "GPU 温度暂不可用，请检查 NVIDIA 驱动。CPU 可用时继续调档。"
+                "GPU 温度暂不可用，请检查显卡驱动。CPU 可用时继续调档。"
             }
             Some(_) => "用稳固支架将笔记本架在顶出风口上方，留出进风空隙。",
             None => "正在连接本地监控线程…",
@@ -231,14 +231,14 @@ impl App {
         let gpu = s.and_then(|v| v.temp);
         let cpu_name = match s {
             Some(v) if v.demo => "演示 · CPU Package",
-            Some(v) if v.cpu_source.as_deref() == Some("Argus") => "Argus · CPU Package",
-            Some(v) if v.argus_enabled => "等待 Argus 温度源",
+            Some(v) if v.cpu_temp.is_some() => "封装温度",
+            Some(v) if v.argus_enabled => "等待温度读数",
             _ => "可在设备页启用 CPU",
         };
         let gpu_name = match s {
             Some(v) if v.demo => "演示 · GPU 温度",
-            Some(v) if v.sensor_error.is_some() => "NVML 暂不可用",
-            _ => "NVIDIA · NVML",
+            Some(v) if v.sensor_error.is_some() => "暂不可用",
+            _ => "显卡核心温度",
         };
         let fan_name = match s {
             Some(v) if v.demo => "演示 · 最爱模式",
@@ -327,8 +327,8 @@ impl App {
         };
         let left = 85;
         let right = 707;
-        let start = 251;
-        let bottom = 368;
+        let start = 256;
+        let bottom = 365;
         for i in 0..=4 {
             let y = start + (bottom - start) * i / 4;
             let shade = if i == 4 { 0x474A50 } else { 0x383A3F };
@@ -337,7 +337,7 @@ impl App {
                 dc,
                 self.small,
                 DIM,
-                rect(32, y - 11, 43, 22),
+                rect(31, y - 8, 44, 16),
                 &format!("{}°", top - (top - low) * i / 4),
                 gd::DT_RIGHT,
             );

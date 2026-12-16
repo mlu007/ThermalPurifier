@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "thermal-purifier"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "aes",
  "cbc",

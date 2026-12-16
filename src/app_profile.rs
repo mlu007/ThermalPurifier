@@ -135,13 +135,13 @@ pub fn set_open_on_start(path: &Path, enabled: bool) -> Result<(), String> {
 }
 pub fn set_cpu(panel: &Path, enabled: bool) -> Result<(), String> {
     let file = panel.join("cpu-source.txt");
-    atomic_config(&file, if enabled { b"argus" } else { b"independent" })
+    atomic_config(&file, if enabled { b"native" } else { b"independent" })
 }
-/// Previously paired installations keep their existing, read-only sensor.
-pub fn uses_argus(panel: &Path, existing_pair: bool) -> bool {
+/// Keep an existing user's on/off preference across the backend change.
+pub fn cpu_enabled(panel: &Path, default_enabled: bool) -> bool {
     match fs::read(panel.join("cpu-source.txt")) {
-        Ok(v) => v == b"argus",
-        Err(ref e) if e.kind() == io::ErrorKind::NotFound => existing_pair,
+        Ok(v) => v == b"native" || v == b"argus",
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound => default_enabled,
         Err(_) => false,
     }
 }
@@ -218,12 +218,12 @@ mod tests {
     fn independent_by_default_preserve_legacy_pair_and_explicit_override() {
         let path = std::env::temp_dir().join(format!("tp-prefs-{}", unique().unwrap()));
         prepare_panel(&path).unwrap();
-        assert!(!uses_argus(&path, false));
-        assert!(uses_argus(&path, true));
+        assert!(!cpu_enabled(&path, false));
+        assert!(cpu_enabled(&path, true));
         set_cpu(&path, false).unwrap();
-        assert!(!uses_argus(&path, true));
+        assert!(!cpu_enabled(&path, true));
         set_cpu(&path, true).unwrap();
-        assert!(uses_argus(&path, false));
+        assert!(cpu_enabled(&path, false));
         assert!(store_control(&path, b"{\"paused\":true}"));
         assert_eq!(
             fs::read(path.join("control.json")).unwrap(),

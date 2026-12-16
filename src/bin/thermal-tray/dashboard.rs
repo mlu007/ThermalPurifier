@@ -146,6 +146,10 @@ impl App {
                 SendMessageW(h, EM_LIMITTEXT, 3, 0);
             }
         }
+        self.ctl.fan_max = self.put("EDIT", "7", 204, 421, 59, 23, ES_CENTER as u32 | ES_NUMBER as u32 | WS_TABSTOP, 1230, self.title);
+        SendMessageW(self.ctl.fan_max, EM_LIMITTEXT, 2, 0);
+        self.ctl.sampling = self.put("EDIT", "10", 524, 421, 68, 23, ES_CENTER as u32 | ES_NUMBER as u32 | WS_TABSTOP, 1231, self.title);
+        SendMessageW(self.ctl.sampling, EM_LIMITTEXT, 3, 0);
         self.ctl.reset = self.button("恢复默认", 468, 449, 112, 40, RESET);
         self.ctl.apply = self.button("保存阈值", 591, 449, 120, 40, APPLY);
         self.ctl.hint = self.put("STATIC", "", 0, 0, 0, 0, 0, 0, self.body);
@@ -169,8 +173,11 @@ impl App {
         self.ctl.login = self.button("登录自启", 574, 266, 137, 36, LOGIN);
         self.ctl.power_start = self.button("启动时开机", 574, 328, 137, 36, START_DEVICE);
         self.ctl.allow_cpu = self.button("处理器温度", 574, 390, 137, 36, CPU_INPUT);
+        self.ctl.pair_help = self.button("首次配对", 599, 83, 112, 30, PAIR_HELP);
+        self.ctl.sensor_help = self.button("安装驱动", 456, 390, 108, 36, SENSOR_HELP);
         self.load_settings();
-        self.switch(0);
+        let needs_pair = self.trial.is_none() && self.config.as_ref().is_some_and(|p| !Config::read(p).is_ok_and(|c| c.live));
+        self.switch(if needs_pair { 2 } else { 0 });
         self.refresh_view();
     }
     unsafe fn load_settings(&mut self) {
@@ -203,7 +210,8 @@ impl App {
         controls(&c.levels, page == 0);
         controls(&c.fields, page == 1);
         controls(&c.cpu_fields, page == 1);
-        controls(&[c.apply, c.reset], page == 1);
+        controls(&[c.apply, c.reset, c.fan_max, c.sampling], page == 1);
+        if page == 1 { Self::text(c.sampling, &self.status.as_ref().map_or(10, |s| s.poll_seconds).to_string()); Self::text(c.fan_max, &self.status.as_ref().map_or(7, |s| s.fan_max).to_string()); }
         controls(
             &[
                 c.ip,
@@ -212,6 +220,8 @@ impl App {
                 c.login,
                 c.power_start,
                 c.allow_cpu,
+                c.pair_help,
+                c.sensor_help,
             ],
             page == 2,
         );
@@ -236,7 +246,27 @@ impl App {
             }
             RESET => {
                 self.write_fields(DEFAULT_UP, CPU_UP);
+                Self::text(c.fan_max, "7");
+                Self::text(c.sampling, "10");
                 Self::text(c.hint, "已填入默认值，保存后生效。");
+            }
+            PAIR_HELP => {
+                let choice = MessageBoxW(self.hwnd, wide("1. 先在米家绑定自己的米家空气净化器 2。\n2. 电脑和净化器接到同一局域网，从路由器取得净化器 IPv4。\n3. 使用自己的米家账号获取该设备的 miIO 令牌（不是账号密码），填入后点「验证并保存」。\n\n本应用不会收集米家密码或上传令牌。是否打开开源工具的取令牌文档？").as_ptr(), wide("首次配对").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION);
+                if choice == IDYES {
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, wide("open").as_ptr(), wide("https://python-miio.readthedocs.io/en/latest/discovery.html").as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+            }
+            SENSOR_HELP => {
+                if sensor_setup::ready() { Self::text(c.device_hint,"CPU 温度服务已经在运行。"); self.repaint(); return true; }
+                let choice = MessageBoxW(self.hwnd, wide("安装软件内置的官方签名驱动和只读 CPU 温度服务？Windows 将要求管理员确认。驱动窗口中请保留默认的签名检查，不要选择无签名版本。").as_ptr(), wide("安装 CPU 温度驱动").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION);
+                if choice == IDYES {
+                    if let Ok(exe) = std::env::current_exe() {
+                        use std::os::windows::ffi::OsStrExt;
+                        let target: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+                        let ret = windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, wide("runas").as_ptr(), target.as_ptr(), wide("--install-cpu-driver").as_ptr(), null(), SW_SHOWNORMAL);
+                        if ret as isize <= 32 { Self::text(c.device_hint,"没有启动安装，未更改系统。"); }
+                    }
+                }
             }
             CPU_INPUT if self.config.is_some() && self.setup.is_none() => {
                 let on = !self.worker.signal.permits_cpu();
@@ -247,7 +277,7 @@ impl App {
                         Self::text(
                             c.device_hint,
                             if on {
-                                "已启用可选的 Argus 只读温度源。"
+                                "已启用只读 CPU 温度监控。"
                             } else {
                                 "已停用 CPU 扩展，GPU 独立调档。"
                             },
@@ -283,6 +313,9 @@ impl App {
     unsafe fn buttons(&self) {
         let c = &self.ctl;
         let ready = self.status.is_some();
+        EnableWindow(c.fan_max, ready as i32);
+        EnableWindow(c.sampling, ready as i32);
+        Self::text(c.levels[4], &self.status.as_ref().map_or(7, |s| s.fan_max).to_string());
         for &h in c
             .levels
             .iter()
@@ -362,6 +395,8 @@ impl App {
                     c.login,
                     c.power_start,
                     c.allow_cpu,
+                c.pair_help,
+                c.sensor_help,
                 ]
                 .iter(),
             )
@@ -397,6 +432,7 @@ impl App {
             .or_else(|| self.status.clone().filter(|s| s.expires >= sync_now()));
         let mut changed = self.status != next;
         if let Some(s) = next.as_ref() {
+            if self.status.as_ref().is_some_and(|old| old.poll_seconds != s.poll_seconds) { self.history.clear(); }
             if self.last_sample != s.expires
                 || self
                     .history
@@ -411,6 +447,8 @@ impl App {
             }
             if !self.init_fields {
                 self.write_fields(s.thresholds.up, s.cpu_up);
+                Self::text(self.ctl.fan_max, &s.fan_max.to_string());
+                Self::text(self.ctl.sampling, &s.poll_seconds.to_string());
                 self.init_fields = true;
             }
             if let Some((want, sent)) = self.pending {
@@ -418,7 +456,7 @@ impl App {
                     self.pending = None;
                     Self::text(self.ctl.hint, "已应用");
                     changed = true;
-                } else if sent.elapsed().as_secs() > s.poll_seconds + 15 {
+                } else if sent.elapsed().as_secs() > 15 {
                     self.pending = None;
                     Self::text(self.ctl.hint, "没有收到确认，请检查当前设置。");
                     changed = true;

@@ -41,6 +41,8 @@ pub struct Control {
     pub manual_level: Option<u8>,
     thresholds: Option<SavedThresholds>,
     cpu_up: Option<[u8; 4]>,
+    fan_max: Option<u8>,
+    poll_seconds: Option<u64>,
 }
 impl Control {
     pub fn thresholds(self, defaults: Rules) -> Thresholds {
@@ -49,11 +51,27 @@ impl Control {
             _ => Thresholds { up: defaults.up },
         }
     }
+    pub fn interval(self, fallback: u64) -> u64 {
+        self.poll_seconds.unwrap_or(fallback)
+    }
     pub fn cpu_up(self) -> [u8; 4] {
         self.cpu_up.unwrap_or(CPU_UP)
     }
-    pub fn manual(self) -> Option<Band> {
-        self.manual_level.and_then(Band::for_level)
+    pub fn fan_max(self) -> u8 {
+        self.fan_max.unwrap_or(7)
+    }
+    pub fn manual(self) -> Option<u8> {
+        self.manual_level
+            .filter(|&n| Band::for_level(n).is_some() || (n > 7 && n <= self.fan_max()))
+    }
+    pub fn target(self, auto: Band) -> u8 {
+        self.manual().unwrap_or_else(|| {
+            if auto.level() == 7 {
+                self.fan_max()
+            } else {
+                auto.level()
+            }
+        })
     }
 }
 
@@ -68,6 +86,7 @@ pub struct Status<'a> {
     pub mode: Option<&'a str>,
     pub level: Option<u8>,
     pub target_level: u8,
+    pub fan_max: u8,
     pub manual_level: Option<u8>,
     pub paused: bool,
     pub thresholds: Thresholds,
@@ -103,7 +122,9 @@ impl Panel {
             .filter(|&len| len <= 2048)
             .and_then(|_| serde_json::from_slice::<Control>(&data).ok())
             .filter(|c| {
-                (c.manual_level.is_none() || c.manual().is_some())
+                (7..=17).contains(&c.fan_max())
+                    && c.poll_seconds.is_none_or(|n| (2..=300).contains(&n))
+                    && (c.manual_level.is_none() || c.manual().is_some())
                     && valid_thresholds(c.thresholds(rules).up)
                     && valid_thresholds(c.cpu_up())
             });
@@ -142,7 +163,7 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
     let rules = Config::default().rules();
     let mut policy = Policy::new(rules);
     let mut panel = Panel::new(path);
-    let mut applied = Band::LOW;
+    let mut applied = Band::LOW.level();
     let demo = [
         48, 52, 55, 57, 59, 65, 69, 73, 76, 78, 80, 86, 87, 88, 88, 88, 84, 82, 78, 78, 76, 64, 60,
         54, 49, 48, 47, 46,
@@ -158,7 +179,7 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
         } else {
             Some(t)
         });
-        let target = c.manual().unwrap_or(auto);
+        let target = c.target(auto);
         if !c.paused {
             applied = target;
         }
@@ -169,27 +190,51 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
             cpu_temp: Some(t.saturating_add(7)),
             cpu_source: Some("Demo"),
             argus_enabled: false,
-            poll_seconds: 1,
+            poll_seconds: c.interval(1),
             power: Some(true),
             mode: Some("favorite"),
-            level: Some(applied.level()),
-            target_level: target.level(),
+            level: Some(applied),
+            target_level: target,
             manual_level: c.manual_level,
+            fan_max: c.fan_max(),
             paused: c.paused,
             thresholds: c.thresholds(rules),
             cpu_up: c.cpu_up(),
             sensor_error: None,
             device_error: None,
             control_error: panel.invalid,
-            expires: expires(4),
+            expires: expires(c.interval(1) + 4),
         })?;
-        signal.wait(Duration::from_millis(1000));
+        signal.wait(Duration::from_secs(c.interval(1)));
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expanded_ceiling_changes_only_the_top_band_and_bounds_manual() {
+        let top = Band::for_level(7).unwrap();
+        let lower = Band::for_level(6).unwrap();
+        assert_eq!(Control::default().target(top), 7);
+        let auto = Control {
+            fan_max: Some(13),
+            ..Control::default()
+        };
+        assert_eq!(auto.target(top), 13);
+        assert_eq!(auto.target(lower), 6);
+        let manual = Control {
+            manual_level: Some(10),
+            ..auto
+        };
+        assert_eq!(manual.target(lower), 10);
+        assert!(Control {
+            manual_level: Some(14),
+            ..auto
+        }
+        .manual()
+        .is_none());
+    }
     #[test]
     fn validates_controls_without_losing_last_good_state() {
         let rules = Config::default().rules();

@@ -2,6 +2,7 @@
 pub mod app_profile;
 pub mod config;
 mod cpu;
+pub use cpu::run_sensor_service;
 mod lan;
 mod panel;
 mod policy;
@@ -23,7 +24,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "thermal-purifier 0.6.0 — Xiaomi Air Purifier 2 / NVIDIA GPU
+const HELP: &str = "thermal-purifier 0.7.0 — Xiaomi Air Purifier 2
   thermal-purifier simulate [45,70,70,70,82,82,82,...]
   thermal-purifier validate --config config.toml
   thermal-purifier probe --config config.toml
@@ -49,6 +50,7 @@ pub fn cli(args: Vec<String>) -> Result<(), String> {
         ),
         ["simulate", samples] => simulate(samples),
         ["cpu"] => cpu_probe(),
+        ["--cpu-service"] => cpu::run_sensor_service(),
         ["simulate-cpu"] => simulate_cpu(&[74, 75, 85, 95, 100]),
         ["simulate-cpu", values] => {
             let values = values
@@ -116,10 +118,10 @@ fn cpu_probe() -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(125));
     }
-    Err("No CPU package temperature from the authorized Argus service.".into())
+    Err("No CPU package temperature from the native reader.".into())
 }
 fn simulate_cpu(samples: &[u8]) -> Result<(), String> {
-    println!("CPU simulation: no Argus calls, no device contacted");
+    println!("CPU simulation: no hardware calls, no device contacted");
     for &t in samples {
         let mut p = CpuPolicy::new(1, 1);
         if let Some(b) = p.sample(Some(t)) {
@@ -315,10 +317,9 @@ fn run_until(
     }
     let mut gpu = sensor::Gpu::default();
     let mut log = Log::new(cfg, path)?;
-    let delay = Duration::from_secs(cfg.poll_seconds);
     let mut state = Policy::new(cfg.rules());
     let rules = cfg.rules();
-    let cpu_input = cpu::Sampler::with_argus(monitor.permits_cpu());
+    let cpu_input = cpu::Sampler::with_enabled(monitor.permits_cpu());
     let mut cpu_policy = CpuPolicy::new(rules.up_samples, rules.down_samples);
     let mut cpu_error = None;
     let mut gpu_missing = 0u8;
@@ -347,6 +348,7 @@ fn run_until(
         }
         let control = dashboard.as_ref().map(|p| p.control).unwrap_or_default();
         cpu_policy.set_thresholds(control.cpu_up());
+        let seconds = control.interval(cfg.poll_seconds);
 
         if !started && !control.paused {
             match lan.as_ref().expect("live mode").power_on() {
@@ -371,7 +373,7 @@ fn run_until(
         condition(
             &mut cpu_error,
             (allow_argus && package.is_none())
-                .then(|| "CPU package temperature unavailable from Argus".to_owned()),
+                .then(|| "CPU package temperature unavailable from native reader".to_owned()),
             &mut log,
             "CPU",
         );
@@ -401,7 +403,7 @@ fn run_until(
             },
             cpu_auto,
         );
-        let target = manual.unwrap_or(auto);
+        let target = control.target(auto);
         let can_change = manual.is_some() || temperature.is_some() || cpu_t.is_some();
         if can_change && last_target != Some(target) {
             let marks = if manual.is_some() {
@@ -410,16 +412,19 @@ fn run_until(
                 let compact = |v: Option<u8>| v.map(|t| t.to_string()).unwrap_or("NA".into());
                 format!("CPU {} C / GPU {} C", compact(cpu_t), compact(temperature))
             };
-            log.line(&format!("{marks} -> {}", label(target)));
+            log.line(&format!("{marks} -> {}", format_args!("Favorite/{target}")));
             last_target = Some(target);
         }
         if can_change && started && !control.paused && last_sent != Some(target) {
             if let Some(device) = &lan {
-                match device.favorite(target.level()) {
+                match device.favorite(target) {
                     Ok(()) => {
                         last_sent = Some(target);
                         condition(&mut lan_error, None, &mut log, "purifier");
-                        log.line(&format!("purifier: confirmed {}", label(target)));
+                        log.line(&format!(
+                            "purifier: confirmed {}",
+                            format_args!("Favorite/{target}")
+                        ));
                     }
                     Err(e) => condition(&mut lan_error, Some(e), &mut log, "purifier"),
                 }
@@ -434,7 +439,7 @@ fn run_until(
             let status = panel::Status {
                 demo: false,
                 argus_enabled: allow_argus,
-                poll_seconds: cfg.poll_seconds,
+                poll_seconds: seconds,
                 live: lan.is_some(),
                 temp: temperature,
                 cpu_temp: cpu_t,
@@ -442,7 +447,8 @@ fn run_until(
                 power: snapshot.map(|s| s.0),
                 mode: snapshot.map(|s| s.1),
                 level: snapshot.and_then(|s| if s.0 && s.1 == "favorite" { s.2 } else { None }),
-                target_level: target.level(),
+                target_level: target,
+                fan_max: control.fan_max(),
                 manual_level: control.manual_level,
                 paused: control.paused,
                 thresholds: control.thresholds(rules),
@@ -454,11 +460,11 @@ fn run_until(
                     .or(lan_error.as_ref())
                     .map(String::as_str),
                 control_error: p.invalid,
-                expires: panel::expires(cfg.poll_seconds + 35),
+                expires: panel::expires(seconds + 35),
             };
             condition(&mut panel_error, p.publish(status).err(), &mut log, "panel");
         }
-        monitor.wait(delay);
+        monitor.wait(Duration::from_secs(seconds));
     }
     Ok(())
 }
