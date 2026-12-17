@@ -63,7 +63,8 @@ mod native {
     const SAVE_DEVICE: usize = 1016;
     const PAIR_HELP: usize = 1017;
     const SENSOR_HELP: usize = 1018;
-    const LEVELS: [u8; 5] = [2, 4, 5, 6, 7];
+    const LEVELS: [u8; 5] = [0, 1, 2, 3, 4];
+    const RECOVERY: usize = 1118;
     const TEST_LIMIT: Duration = Duration::from_secs(65);
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -84,6 +85,8 @@ mod native {
     }
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Control {
+        gear_version: u8,
+        recover_off: bool,
         paused: bool,
         manual_level: Option<u8>,
         thresholds: Thresholds,
@@ -115,12 +118,19 @@ mod native {
         #[serde(default = "default_fan_max")]
         fan_max: u8,
         expires: u64,
+        #[serde(default)]
+        sample_seq: u64,
+        #[serde(default = "default_recovery")]
+        recover_off: bool,
         sensor_error: Option<String>,
         device_error: Option<String>,
         control_error: bool,
     }
     fn default_fan_max() -> u8 {
-        7
+        4
+    }
+    fn default_recovery() -> bool {
+        true
     }
     fn poll_default() -> u64 {
         10
@@ -128,6 +138,8 @@ mod native {
     impl Status {
         fn control(&self) -> Control {
             Control {
+                gear_version: 2,
+                recover_off: self.recover_off,
                 paused: self.paused,
                 manual_level: self.manual_level,
                 thresholds: self.thresholds,
@@ -146,23 +158,8 @@ mod native {
     }
     impl Worker {
         fn start(demo: bool, test: bool) -> Result<Self, String> {
-            let installed = env::var_os("ProgramFiles")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-                .join("ThermalPurifier")
-                .join("panel");
-            if !demo
-                && !test
-                && installed.join("status.json").is_file()
-                && installed.join("control.json").is_file()
-                && env::args_os().any(|a| a == "--legacy-service")
-            {
-                return Ok(Self {
-                    child: None,
-                    signal: thermal_purifier::Monitor::new(false),
-                    panel: installed,
-                    scratch: None,
-                });
+            if env::args_os().any(|a| a == "--legacy-service") {
+                return Err("新版档位不兼容旧服务，请从独立程序运行。".into());
             }
             let local = app_profile::root()?;
             let mut work = Self {
@@ -233,24 +230,15 @@ mod native {
                 return false;
             };
             if self.child.is_some() {
+                self.signal.begin_control_update();
                 let saved = app_profile::store_control(&self.panel, &bytes);
+                self.signal.end_control_update();
                 if saved {
                     self.wake();
                 }
                 return saved;
             }
-            // The optional old service pre-creates control.json; keep its ACL.
-            use std::io::Write;
-            let saved = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(self.panel.join("control.json"))
-                .and_then(|mut f| f.write_all(&bytes))
-                .is_ok();
-            if saved {
-                self.wake();
-            }
-            saved
+            false
         }
     }
     impl Drop for Worker {
@@ -265,6 +253,7 @@ mod native {
                 ] {
                     let _ = fs::remove_file(dir.join(name));
                 }
+                let _ = fs::remove_file(dir.join("panel").join(thermal_purifier::CONTROL_FILE));
                 let _ = fs::remove_dir(dir.join("panel"));
                 let _ = fs::remove_dir(dir);
             }
@@ -279,6 +268,7 @@ mod native {
         allow_cpu: HWND,
         fan_max: HWND,
         sampling: HWND,
+        recover_off: HWND,
         power_start: HWND,
         login: HWND,
         fields: [HWND; 4],
@@ -529,11 +519,11 @@ mod native {
                     request.thresholds = Thresholds { up };
                     request.cpu_up = cpu_up;
                     let Ok(max) = get_label(self.ctl.fan_max).trim().parse::<u8>() else {
-                        Self::text(self.ctl.hint, "请输入 7 至 17 的风量上限。");
+                        Self::text(self.ctl.hint, "请输入 0 至 4 的风量上限。");
                         return;
                     };
-                    if !(7..=17).contains(&max) {
-                        Self::text(self.ctl.hint, "风量上限必须为 7 至 17。");
+                    if max > default_fan_max() {
+                        Self::text(self.ctl.hint, "风量上限必须为 0 至 4。");
                         return;
                     }
                     request.fan_max = max;
@@ -553,12 +543,16 @@ mod native {
                 PAUSE => {
                     request.paused = !request.paused;
                 }
+                RECOVERY => {
+                    request.recover_off = !request.recover_off;
+                }
                 id if (GEAR..GEAR + 5).contains(&id) => {
-                    request.manual_level = Some(if id == GEAR + 4 {
-                        request.fan_max
-                    } else {
-                        LEVELS[id - GEAR]
-                    });
+                    let gear = LEVELS[id - GEAR];
+                    if gear > request.fan_max {
+                        Self::text(self.ctl.hint, "该档超过风量上限，请先在调温策略中调整。");
+                        return;
+                    }
+                    request.manual_level = Some(gear);
                     request.paused = false;
                 }
                 AUTO => {
@@ -654,35 +648,49 @@ mod native {
                     }
                     Self::text(self.ctl.fields[0], "54");
                     Self::text(self.ctl.cpu_fields[0], "74");
-                    if s.fan_max != 7 {
+                    if s.fan_max != 4 {
                         return;
                     }
-                    Self::text(self.ctl.fan_max, "12");
+                    Self::text(self.ctl.fan_max, "3");
                     Self::text(self.ctl.sampling, "5");
                     APPLY
                 }
                 1 if s.thresholds.up[0] == 54
                     && s.cpu_up == [74, 85, 95, 100]
-                    && s.fan_max == 12
+                    && s.fan_max == 3
                     && s.poll_seconds == 5 =>
                 {
                     r.out.push("GPU_CPU_THRESHOLDS=PASS".into());
-                    GEAR + 4
+                    if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(
+                        self.ctl.levels[4],
+                    ) != 0
+                    {
+                        return;
+                    }
+                    GEAR + 3
                 }
-                2 if s.manual_level == Some(12) && s.target_level == 12 => {
-                    r.out.push("FAN_MAX_7_TO_12=PASS".into());
+                2 if s.manual_level == Some(3) && s.target_level == 3 => {
+                    r.out.push("NATIVE_3_AND_CAP_4_TO_3=PASS".into());
                     r.out.push("SAMPLE_INTERVAL_5_SEC=PASS".into());
+                    GEAR
+                }
+                3 if s.manual_level == Some(0) && s.target_level == 0 => {
+                    r.out.push("NATIVE_0=PASS".into());
+                    RECOVERY
+                }
+                4 if !s.recover_off => {
+                    r.out.push("POWER_RECOVERY_TOGGLE=PASS".into());
                     AUTO
                 }
-                3 if s.manual_level.is_none() => {
+                5 if s.manual_level.is_none() => {
                     r.out.push("BACK_TO_AUTO=PASS".into());
                     PAUSE
                 }
-                4 if s.paused => {
+                6 if s.paused => {
                     r.out.push("PAUSE=PASS".into());
                     CLOSE_PANEL
                 }
-                5 if IsWindowVisible(self.hwnd) == 0 => {
+                7 if IsWindowVisible(self.hwnd) == 0 => {
                     r.out.push("HIDDEN_TO_TRAY=PASS".into());
                     if self.did_tray {
                         r.out.push("TRAY_ICON_REGISTERED=PASS".into());
@@ -691,12 +699,12 @@ mod native {
                     PostMessageW(self.hwnd, TRAY_MSG, 1, WM_LBUTTONUP as LPARAM);
                     return;
                 }
-                6 if IsWindowVisible(self.hwnd) != 0 => {
+                8 if IsWindowVisible(self.hwnd) != 0 => {
                     r.out.push("REOPENED=PASS".into());
                     TAB
                 }
-                7 if !self.worker.signal.permits_cpu() => TAB + 2,
-                7 if s.argus_enabled
+                9 if !self.worker.signal.permits_cpu() => TAB + 2,
+                9 if s.argus_enabled
                     && (s.cpu_temp.is_some() || r.start.elapsed().as_secs() > 12) =>
                 {
                     r.out.push(format!(
@@ -708,16 +716,16 @@ mod native {
                     self.worker.wake();
                     TAB + 2
                 }
-                8 if !s.argus_enabled && s.cpu_temp.is_none() && self.page == 2 => {
+                10 if !s.argus_enabled && s.cpu_temp.is_none() && self.page == 2 => {
                     r.out.push("DISABLE_CPU=PASS".into());
                     r.out.push("DEVICE_TAB=PASS".into());
                     TAB + 1
                 }
-                9 if self.page == 1 => {
+                11 if self.page == 1 => {
                     r.out.push("POLICY_TAB=PASS".into());
                     TAB
                 }
-                10 if self.page == 0 => {
+                12 if self.page == 0 => {
                     r.out.push("DASHBOARD_TAB=PASS".into());
                     r.ok = self.did_tray;
                     EXIT

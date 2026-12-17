@@ -5,12 +5,13 @@ use crate::thresholds::{CPU_UP, HYSTERESIS};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Band(usize);
 
-pub const LEVELS: [u8; 5] = [2, 4, 5, 6, 7];
+pub const LEVELS: [u8; 5] = [0, 1, 2, 3, 4];
 impl Band {
     pub const LOW: Self = Self(0);
     pub fn level(self) -> u8 {
         LEVELS[self.0]
     }
+    #[cfg(test)]
     pub fn for_level(level: u8) -> Option<Self> {
         LEVELS.iter().position(|value| *value == level).map(Self)
     }
@@ -83,8 +84,8 @@ mod tests {
     fn five_favorite_levels_and_no_native_auto() {
         let mut p = controller();
         let rising: Vec<_> = (0..13).map(|_| p.sample(Some(90)).level()).collect();
-        assert_eq!(rising, [2, 2, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7]);
-        for level in [6, 5, 4, 2] {
+        assert_eq!(rising, [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]);
+        for level in [3, 2, 1, 0] {
             for _ in 0..8 {
                 assert_ne!(p.sample(Some(39)).level(), level);
             }
@@ -96,19 +97,19 @@ mod tests {
         let mut p = controller();
         p.sample(Some(55));
         p.sample(Some(60));
-        assert_eq!(p.sample(None).level(), 2);
-        assert_eq!(p.sample(Some(56)).level(), 2);
+        assert_eq!(p.sample(None).level(), 0);
+        assert_eq!(p.sample(Some(56)).level(), 0);
         p.sample(Some(56));
-        assert_eq!(p.sample(Some(56)).level(), 4);
+        assert_eq!(p.sample(Some(56)).level(), 1);
         for _ in 0..12 {
-            assert_eq!(p.sample(Some(51)).level(), 4);
+            assert_eq!(p.sample(Some(51)).level(), 1);
         }
     }
     #[test]
     fn invalid_level_or_threshold_rejected() {
         assert!(valid_thresholds(DEFAULT_UP));
         assert!(!valid_thresholds([55, 56, 75, 85]));
-        assert_eq!(Band::for_level(7).unwrap().level(), 7);
+        assert_eq!(Band::for_level(4).unwrap().level(), 4);
         assert!(Band::for_level(11).is_none());
     }
 }
@@ -193,50 +194,50 @@ mod cpu_tests {
     #[test]
     fn requested_boundaries_and_competing_gpu() {
         for (temp, expected) in [
-            (74, 2),
-            (75, 4),
-            (84, 4),
-            (85, 5),
-            (94, 5),
-            (95, 6),
-            (99, 6),
-            (100, 7),
+            (74, 0),
+            (75, 1),
+            (84, 1),
+            (85, 2),
+            (94, 2),
+            (95, 3),
+            (99, 3),
+            (100, 4),
         ] {
             let mut c = CpuPolicy::new(1, 1);
             assert_eq!(c.sample(Some(temp)).unwrap().level(), expected);
         }
         assert_eq!(
-            combine(Band::for_level(5).unwrap(), Band::for_level(7)).level(),
-            7
+            combine(Band::for_level(2).unwrap(), Band::for_level(4)).level(),
+            4
         );
         assert_eq!(
-            combine(Band::for_level(6).unwrap(), Band::for_level(4)).level(),
-            6
+            combine(Band::for_level(3).unwrap(), Band::for_level(1)).level(),
+            3
         );
     }
     #[test]
     fn custom_thresholds_preserve_hysteresis_and_clear_pending() {
         let mut c = CpuPolicy::new(2, 1);
-        assert_eq!(c.sample(Some(80)).unwrap().level(), 2);
+        assert_eq!(c.sample(Some(80)).unwrap().level(), 0);
         c.set_thresholds([76, 86, 96, 101]);
-        assert_eq!(c.sample(Some(80)).unwrap().level(), 2);
+        assert_eq!(c.sample(Some(80)).unwrap().level(), 0);
         c.set_thresholds([76, 86, 96, 101]);
-        assert_eq!(c.sample(Some(80)).unwrap().level(), 4);
-        assert_eq!(c.sample(Some(72)).unwrap().level(), 4);
-        assert_eq!(c.sample(Some(71)).unwrap().level(), 2);
+        assert_eq!(c.sample(Some(80)).unwrap().level(), 1);
+        assert_eq!(c.sample(Some(72)).unwrap().level(), 1);
+        assert_eq!(c.sample(Some(71)).unwrap().level(), 0);
     }
     #[test]
     fn hold_on_noise_then_expire_an_unavailable_sensor() {
         let mut c = CpuPolicy::new(2, 3);
         assert_eq!(c.sample(None), None);
-        assert_eq!(c.sample(Some(100)).unwrap().level(), 2);
-        assert_eq!(c.sample(Some(100)).unwrap().level(), 7);
-        assert_eq!(c.sample(Some(96)).unwrap().level(), 7);
-        assert_eq!(c.sample(Some(95)).unwrap().level(), 7);
-        assert_eq!(c.sample(Some(95)).unwrap().level(), 7);
-        assert_eq!(c.sample(Some(95)).unwrap().level(), 6);
-        assert_eq!(c.sample(None).unwrap().level(), 6);
-        assert_eq!(c.sample(None).unwrap().level(), 6);
+        assert_eq!(c.sample(Some(100)).unwrap().level(), 0);
+        assert_eq!(c.sample(Some(100)).unwrap().level(), 4);
+        assert_eq!(c.sample(Some(96)).unwrap().level(), 4);
+        assert_eq!(c.sample(Some(95)).unwrap().level(), 4);
+        assert_eq!(c.sample(Some(95)).unwrap().level(), 4);
+        assert_eq!(c.sample(Some(95)).unwrap().level(), 3);
+        assert_eq!(c.sample(None).unwrap().level(), 3);
+        assert_eq!(c.sample(None).unwrap().level(), 3);
         assert_eq!(c.sample(None), None);
     }
 }

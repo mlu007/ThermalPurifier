@@ -146,10 +146,11 @@ impl App {
                 SendMessageW(h, EM_LIMITTEXT, 3, 0);
             }
         }
-        self.ctl.fan_max = self.put("EDIT", "7", 204, 421, 59, 23, ES_CENTER as u32 | ES_NUMBER as u32 | WS_TABSTOP, 1230, self.title);
-        SendMessageW(self.ctl.fan_max, EM_LIMITTEXT, 2, 0);
+        self.ctl.fan_max = self.put("EDIT", "4", 204, 421, 59, 23, ES_CENTER as u32 | ES_NUMBER as u32 | WS_TABSTOP, 1230, self.title);
+        SendMessageW(self.ctl.fan_max, EM_LIMITTEXT, 1, 0);
         self.ctl.sampling = self.put("EDIT", "10", 524, 421, 68, 23, ES_CENTER as u32 | ES_NUMBER as u32 | WS_TABSTOP, 1231, self.title);
         SendMessageW(self.ctl.sampling, EM_LIMITTEXT, 3, 0);
+        self.ctl.recover_off = self.button("异常恢复", 557, 369, 154, 34, RECOVERY);
         self.ctl.reset = self.button("恢复默认", 468, 449, 112, 40, RESET);
         self.ctl.apply = self.button("保存阈值", 591, 449, 120, 40, APPLY);
         self.ctl.hint = self.put("STATIC", "", 0, 0, 0, 0, 0, 0, self.body);
@@ -210,8 +211,8 @@ impl App {
         controls(&c.levels, page == 0);
         controls(&c.fields, page == 1);
         controls(&c.cpu_fields, page == 1);
-        controls(&[c.apply, c.reset, c.fan_max, c.sampling], page == 1);
-        if page == 1 { Self::text(c.sampling, &self.status.as_ref().map_or(10, |s| s.poll_seconds).to_string()); Self::text(c.fan_max, &self.status.as_ref().map_or(7, |s| s.fan_max).to_string()); }
+        controls(&[c.apply, c.reset, c.fan_max, c.sampling, c.recover_off], page == 1);
+        if page == 1 { Self::text(c.sampling, &self.status.as_ref().map_or(10, |s| s.poll_seconds).to_string()); Self::text(c.fan_max, &self.status.as_ref().map_or(default_fan_max(), |s| s.fan_max).to_string()); }
         controls(
             &[
                 c.ip,
@@ -246,7 +247,7 @@ impl App {
             }
             RESET => {
                 self.write_fields(DEFAULT_UP, CPU_UP);
-                Self::text(c.fan_max, "7");
+                Self::text(c.fan_max, "4");
                 Self::text(c.sampling, "10");
                 Self::text(c.hint, "已填入默认值，保存后生效。");
             }
@@ -315,13 +316,20 @@ impl App {
         let ready = self.status.is_some();
         EnableWindow(c.fan_max, ready as i32);
         EnableWindow(c.sampling, ready as i32);
-        Self::text(c.levels[4], &self.status.as_ref().map_or(7, |s| s.fan_max).to_string());
+        let cap = self.status.as_ref().map_or(default_fan_max(), |s| s.fan_max);
+        for (gear, &h) in c.levels.iter().enumerate() {
+            EnableWindow(h, (ready && gear as u8 <= cap) as i32);
+        }
+        Self::text(c.recover_off, if self.status.as_ref().is_none_or(|s| s.recover_off) {
+            "异常恢复：开"
+        } else {
+            "异常恢复：关"
+        });
         for &h in c
-            .levels
+            .fields
             .iter()
-            .chain(c.fields.iter())
             .chain(c.cpu_fields.iter())
-            .chain([c.apply, c.reset, c.pause, c.automatic].iter())
+            .chain([c.apply, c.reset, c.pause, c.automatic, c.recover_off].iter())
         {
             EnableWindow(h, ready as i32);
         }
@@ -433,13 +441,9 @@ impl App {
         let mut changed = self.status != next;
         if let Some(s) = next.as_ref() {
             if self.status.as_ref().is_some_and(|old| old.poll_seconds != s.poll_seconds) { self.history.clear(); }
-            if self.last_sample != s.expires
-                || self
-                    .history
-                    .last()
-                    .is_none_or(|p| p != &[s.cpu_temp, s.temp])
-            {
-                self.last_sample = s.expires;
+            let sample = if s.sample_seq == 0 { s.expires } else { s.sample_seq };
+            if self.last_sample != sample {
+                self.last_sample = sample;
                 if self.history.len() == READINGS {
                     self.history.remove(0);
                 }

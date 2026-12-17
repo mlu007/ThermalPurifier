@@ -34,17 +34,67 @@ enum SavedThresholds {
     Legacy(LegacyThresholds),
 }
 
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Deserialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Control {
-    pub paused: bool,
+    gear_version: Option<u8>,
+    pub(crate) paused: bool,
+    recover_off: bool,
     pub manual_level: Option<u8>,
     thresholds: Option<SavedThresholds>,
     cpu_up: Option<[u8; 4]>,
     fan_max: Option<u8>,
     poll_seconds: Option<u64>,
 }
+pub const GEAR_VERSION: u8 = 2;
+pub const DEFAULT_FAN_MAX: u8 = 4;
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            gear_version: None,
+            paused: false,
+            recover_off: true,
+            manual_level: None,
+            thresholds: None,
+            cpu_up: None,
+            fan_max: None,
+            poll_seconds: None,
+        }
+    }
+}
+
 impl Control {
+    fn normalize(mut self, defaults: Rules) -> Option<Self> {
+        if self.gear_version.is_none() {
+            // Old installations stored actual Favorite levels in manual_level and
+            // used fan_max as the fifth button, not as a cap. Preserve the old
+            // manual button position while adopting the new native 0..=4 cap.
+            let old_max = self.fan_max.unwrap_or(7);
+            self.manual_level = match self.manual_level {
+                Some(2) => Some(0),
+                Some(4) => Some(1),
+                Some(5) => Some(2),
+                Some(6) => Some(3),
+                Some(n) if (7..=17).contains(&n) && n <= old_max => Some(4),
+                Some(_) => return None,
+                None => None,
+            };
+            self.gear_version = Some(GEAR_VERSION);
+            self.fan_max = Some(DEFAULT_FAN_MAX);
+        }
+        (self.gear_version == Some(GEAR_VERSION)
+            && self.fan_max() <= DEFAULT_FAN_MAX
+            && self.poll_seconds.is_none_or(|n| (2..=300).contains(&n))
+            && (self.manual_level.is_none() || self.manual().is_some())
+            && valid_thresholds(self.thresholds(defaults).up)
+            && valid_thresholds(self.cpu_up()))
+        .then_some(self)
+    }
+    pub fn recover_off(self) -> bool {
+        self.recover_off
+    }
+
     pub fn thresholds(self, defaults: Rules) -> Thresholds {
         match self.thresholds {
             Some(SavedThresholds::Five(t)) => t,
@@ -58,20 +108,14 @@ impl Control {
         self.cpu_up.unwrap_or(CPU_UP)
     }
     pub fn fan_max(self) -> u8 {
-        self.fan_max.unwrap_or(7)
+        self.fan_max.unwrap_or(DEFAULT_FAN_MAX)
     }
     pub fn manual(self) -> Option<u8> {
-        self.manual_level
-            .filter(|&n| Band::for_level(n).is_some() || (n > 7 && n <= self.fan_max()))
+        self.manual_level.filter(|&n| n <= self.fan_max())
     }
     pub fn target(self, auto: Band) -> u8 {
-        self.manual().unwrap_or_else(|| {
-            if auto.level() == 7 {
-                self.fan_max()
-            } else {
-                auto.level()
-            }
-        })
+        self.manual()
+            .unwrap_or_else(|| auto.level().min(self.fan_max()))
     }
 }
 
@@ -86,7 +130,10 @@ pub struct Status<'a> {
     pub mode: Option<&'a str>,
     pub level: Option<u8>,
     pub target_level: u8,
+    pub sample_seq: u64,
     pub fan_max: u8,
+    pub recover_off: bool,
+    pub device_check_seconds: u64,
     pub manual_level: Option<u8>,
     pub paused: bool,
     pub thresholds: Thresholds,
@@ -116,18 +163,19 @@ impl Panel {
     }
     pub fn update(&mut self, rules: Rules, policy: &mut Policy) {
         let mut data = Vec::new();
-        let next = std::fs::File::open(self.path.join("control.json"))
+        let next = std::fs::File::open(self.path.join(crate::CONTROL_FILE))
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    std::fs::File::open(self.path.join("control.json"))
+                } else {
+                    Err(e)
+                }
+            })
             .and_then(|file| file.take(2049).read_to_end(&mut data))
             .ok()
             .filter(|&len| len <= 2048)
             .and_then(|_| serde_json::from_slice::<Control>(&data).ok())
-            .filter(|c| {
-                (7..=17).contains(&c.fan_max())
-                    && c.poll_seconds.is_none_or(|n| (2..=300).contains(&n))
-                    && (c.manual_level.is_none() || c.manual().is_some())
-                    && valid_thresholds(c.thresholds(rules).up)
-                    && valid_thresholds(c.cpu_up())
-            });
+            .and_then(|c| c.normalize(rules));
         self.invalid = next.is_none();
         if let Some(c) = next {
             if self.control.thresholds(rules) != c.thresholds(rules) {
@@ -168,7 +216,7 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
         48, 52, 55, 57, 59, 65, 69, 73, 76, 78, 80, 86, 87, 88, 88, 88, 84, 82, 78, 78, 76, 64, 60,
         54, 49, 48, 47, 46,
     ];
-    for t in demo.into_iter().cycle() {
+    for (seq, t) in demo.into_iter().cycle().enumerate() {
         if signal.stopped() {
             break;
         }
@@ -195,8 +243,11 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
             mode: Some("favorite"),
             level: Some(applied),
             target_level: target,
+            sample_seq: seq as u64 + 1,
             manual_level: c.manual_level,
             fan_max: c.fan_max(),
+            recover_off: c.recover_off(),
+            device_check_seconds: crate::guard::CHECK_INTERVAL.as_secs(),
             paused: c.paused,
             thresholds: c.thresholds(rules),
             cpu_up: c.cpu_up(),
@@ -213,28 +264,80 @@ pub(crate) fn demo_until(path: &Path, signal: &crate::Monitor) -> Result<(), Str
 mod tests {
     use super::*;
     #[test]
-    fn expanded_ceiling_changes_only_the_top_band_and_bounds_manual() {
-        let top = Band::for_level(7).unwrap();
-        let lower = Band::for_level(6).unwrap();
-        assert_eq!(Control::default().target(top), 7);
-        let auto = Control {
-            fan_max: Some(13),
-            ..Control::default()
-        };
-        assert_eq!(auto.target(top), 13);
-        assert_eq!(auto.target(lower), 6);
-        let manual = Control {
-            manual_level: Some(10),
-            ..auto
-        };
-        assert_eq!(manual.target(lower), 10);
-        assert!(Control {
-            manual_level: Some(14),
-            ..auto
+    fn native_gears_are_direct_and_the_cap_limits_auto_and_manual() {
+        for level in 0..=4 {
+            let band = Band::for_level(level).unwrap();
+            assert_eq!(Control::default().target(band), level);
+            for cap in 0..=4 {
+                let control = Control {
+                    fan_max: Some(cap),
+                    ..Control::default()
+                };
+                assert_eq!(control.target(band), level.min(cap));
+                let manual = Control {
+                    manual_level: Some(level),
+                    ..control
+                };
+                assert_eq!(manual.manual(), (level <= cap).then_some(level));
+            }
         }
-        .manual()
-        .is_none());
     }
+
+    #[test]
+    fn saved_controls_migrate_legacy_favorite_values_but_preserve_native_gears() {
+        let rules = Config::default().rules();
+        for (old, expected) in [(2, 0), (4, 1), (5, 2), (6, 3), (7, 4), (12, 4)] {
+            let old: Control = serde_json::from_value(serde_json::json!({
+                "manual_level":old, "fan_max":12, "paused":true, "poll_seconds":55
+            }))
+            .unwrap();
+            let c = old.normalize(rules).unwrap();
+            assert_eq!(
+                (c.manual(), c.fan_max(), c.paused, c.interval(10)),
+                (Some(expected), 4, true, 55)
+            );
+            assert!(c.recover_off());
+        }
+        for gear in 0..=4 {
+            let new: Control = serde_json::from_value(serde_json::json!({
+                "gear_version":2, "manual_level":gear, "fan_max":gear,"recover_off":false
+            }))
+            .unwrap();
+            let c = new.normalize(rules).unwrap();
+            assert_eq!(c.manual(), Some(gear));
+            assert_eq!(c.fan_max(), gear);
+            assert!(!c.recover_off());
+        }
+        let invalid: Control = serde_json::from_str(r#"{"gear_version":5}"#).unwrap();
+        assert!(invalid.normalize(rules).is_none());
+    }
+    #[test]
+    fn native_settings_override_but_do_not_modify_legacy_profile() {
+        let rules = Config::default().rules();
+        let path =
+            std::env::temp_dir().join(format!("thermal-native-migrate-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let mut p = Panel::new(&path);
+        let mut policy = Policy::new(rules);
+        let old = path.join("control.json");
+        let original = r#"{"paused":true,"manual_level":5}"#;
+        std::fs::write(&old, original).unwrap();
+        p.update(rules, &mut policy);
+        assert_eq!(p.control.manual(), Some(2));
+        assert!(p.control.paused);
+        std::fs::write(
+            path.join(crate::CONTROL_FILE),
+            r#"{"gear_version":2,"manual_level":0,"fan_max":1}"#,
+        )
+        .unwrap();
+        p.update(rules, &mut policy);
+        assert_eq!(p.control.manual(), Some(0));
+        assert_eq!(p.control.fan_max(), 1);
+        assert!(!p.control.paused);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), original);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn validates_controls_without_losing_last_good_state() {
         let rules = Config::default().rules();
@@ -243,15 +346,15 @@ mod tests {
         let mut p = Panel::new(&path);
         let mut policy = Policy::new(rules);
         for (text, invalid, paused, manual) in [
-            (r#"{"paused":true,"manual_level":5}"#, false, true, Some(5)),
-            (r#"{"paused":false,"manual_level":11}"#, true, true, Some(5)),
+            (r#"{"paused":true,"manual_level":5}"#, false, true, Some(2)),
+            (r#"{"paused":false,"manual_level":11}"#, true, true, Some(2)),
             (
                 r#"{"paused":false,"thresholds":{"up":[55,57,75,85]}}"#,
                 true,
                 true,
-                Some(5),
+                Some(2),
             ),
-            (r#"{"paused":false"#, true, true, Some(5)),
+            (r#"{"paused":false"#, true, true, Some(2)),
             (
                 r#"{"paused":false,"thresholds":{"medium_up":65,"high_up":78,"medium_down":60,"high_down":73}}"#,
                 false,

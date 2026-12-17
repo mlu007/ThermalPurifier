@@ -140,10 +140,16 @@ impl Lan {
         Ok(self.session()?.0.state()?.on)
     }
 
-    /// Only the startup action is allowed to turn an appliance on.
+    #[cfg(test)]
     pub fn power_on(&self) -> Result<(), String> {
+        self.power_on_when(|| true)
+    }
+
+    /// Callers must explicitly schedule startup or recover a verified fault.
+    pub fn power_on_when(&self, may_write: impl Fn() -> bool) -> Result<(), String> {
         let (mut session, _) = self.session()?;
         if !session.state()?.on {
+            check_writes(&may_write)?;
             session.set("set_power", json!(["on"]))?;
             if !session.state()?.on {
                 return Err("开机请求已接收，但设备仍报告关机".into());
@@ -186,7 +192,12 @@ impl Lan {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn favorite(&self, level: u8) -> Result<(), String> {
+        self.favorite_when(level, || true)
+    }
+
+    pub fn favorite_when(&self, level: u8, may_write: impl Fn() -> bool) -> Result<(), String> {
         if level > 17 {
             return Err("最爱模式档位必须是 0 至 17".into());
         }
@@ -198,6 +209,7 @@ impl Lan {
         // Program the stored speed before switching modes. If the appliance
         // rejects it, do not activate a stale (possibly louder) Favorite speed.
         if state.level != Some(level) {
+            check_writes(&may_write)?;
             session.set("set_level_favorite", json!([level]))?;
             state = session.state()?;
             if !state.on {
@@ -208,6 +220,7 @@ impl Lan {
             }
         }
         if state.mode != "favorite" {
+            check_writes(&may_write)?;
             session.set("set_mode", json!(["favorite"]))?;
             let actual = session.state()?;
             if !actual.on || actual.mode != "favorite" || actual.level != Some(level) {
@@ -215,6 +228,14 @@ impl Lan {
             }
         }
         Ok(())
+    }
+}
+
+fn check_writes(may_write: &impl Fn() -> bool) -> Result<(), String> {
+    if may_write() {
+        Ok(())
+    } else {
+        Err("control changed; no further device writes were sent".into())
     }
 }
 
@@ -539,6 +560,16 @@ mod tests {
         assert_eq!(using_fake(vec![info(M2)], Lan::probe).unwrap(), M2);
         let err = using_fake(vec![info("zhimi.airpurifier.ma2")], Lan::power_on).unwrap_err();
         assert!(!err.contains("private"));
+    }
+
+    #[test]
+    fn an_in_flight_pause_or_shutdown_stops_writes_after_verified_reads() {
+        using_fake(vec![info(M1), props("off", "favorite", 0)], |lan| {
+            assert!(lan.power_on_when(|| false).is_err());
+        });
+        using_fake(vec![info(M1), props("on", "auto", 3)], |lan| {
+            assert!(lan.favorite_when(0, || false).is_err());
+        });
     }
 
     #[test]

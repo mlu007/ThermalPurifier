@@ -19,7 +19,7 @@ impl App {
                 self.body,
                 SOFT,
                 rect(x, 131, 97, 32),
-                &format!("最爱 {} 档", if i == 3 { self.status.as_ref().map_or(7, |s| s.fan_max) } else { LEVELS[1 + i as usize] }),
+                &format!("升到 {} 档", LEVELS[1 + i as usize]),
                 gd::DT_CENTER,
             );
             for y in [181, 239] {
@@ -39,24 +39,10 @@ impl App {
             "自动模式如何选档",
             0,
         );
-        for (i, t) in [
-            "从最爱 2 档开始。CPU 与 GPU 分别判断，采用需要更大风量的一档。",
-            "持续升温才升档，降温后延迟回落，减少反复切换。手动选档优先于自动。",
-
-        ]
-        .iter()
-        .enumerate()
-        {
-            label(
-                dc,
-                self.small,
-                SOFT,
-                rect(41, 354 + i as i32 * 24, 672, 24),
-                t,
-                0,
-            );
-        }
-        label(dc, self.small, SOFT, rect(41, 414, 159, 34), "最爱上限（7–17，默认 7）", 0);
+        label(dc, self.small, SOFT, rect(41, 354, 519, 24), "从原始 0 档开始，CPU 与 GPU 取较高档，手动优先。", 0);
+        label(dc, self.small, SOFT, rect(41, 378, 509, 24), "每 10 秒检查设备，异常掉档恢复目标；暂停不恢复。", 0);
+        label(dc, self.small, SOFT, rect(41, 402, 512, 18), "0 档仍在运转；风量上限同时限制自动和手动档。", 0);
+        label(dc, self.small, SOFT, rect(41, 420, 159, 28), "风量上限（0–4 档）", 0);
         rounded(dc, &rect(198, 415, 71, 34), 7, EDIT_BG, 0x484C54);
         label(dc, self.small, SOFT, rect(324, 414, 193, 34), "采样间隔（5–300 秒）", 0);
         rounded(dc, &rect(518, 415, 81, 34), 7, EDIT_BG, 0x484C54);

@@ -13,4 +13,4 @@ down_samples = 9
 
 # The GUI stores its personalized thresholds in panel/control.json.
 # GPU defaults 55,65,75,85; optional CPU defaults 75,85,95,100.
-# Favorite fan levels 2,4,5,6,7 (not Xiaomi's room auto mode).
+# Native Favorite levels 0,1,2,3,4 (not Xiaomi's room auto mode).

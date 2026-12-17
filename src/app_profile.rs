@@ -150,7 +150,7 @@ pub fn cpu_enabled(panel: &Path, default_enabled: bool) -> bool {
 pub fn store_control(panel: &Path, bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 2048
-        && atomic_config(&panel.join("control.json"), bytes).is_ok()
+        && atomic_config(&panel.join(crate::CONTROL_FILE), bytes).is_ok()
 }
 
 /// Windows DPAPI binds newly entered device secrets to the current logon.
@@ -226,7 +226,7 @@ mod tests {
         assert!(cpu_enabled(&path, false));
         assert!(store_control(&path, b"{\"paused\":true}"));
         assert_eq!(
-            fs::read(path.join("control.json")).unwrap(),
+            fs::read(path.join(crate::CONTROL_FILE)).unwrap(),
             b"{\"paused\":true}"
         );
         let file = path.join("config.toml");
@@ -239,6 +239,7 @@ mod tests {
         for file in [
             "config.toml",
             "control.json",
+            crate::CONTROL_FILE,
             "status.json",
             "cpu-source.txt",
         ] {

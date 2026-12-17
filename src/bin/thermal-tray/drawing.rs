@@ -41,7 +41,7 @@ impl App {
         let pressed = d.itemState & ODS_SELECTED != 0;
         let focus = d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0;
         let name = match id {
-            id if (GEAR..GEAR + 4).contains(&id) => LEVELS[id - GEAR].to_string(),
+            id if (GEAR..GEAR + 5).contains(&id) => LEVELS[id - GEAR].to_string(),
             SAVE_DEVICE => "验证并保存".to_string(),
             _ => get_label(h),
         };
@@ -93,7 +93,7 @@ impl App {
             AUTO => s.is_some_and(|x| x.manual_level.is_none() && !x.paused),
             PAUSE => s.is_some_and(|x| x.paused),
             id if (GEAR..GEAR + 5).contains(&id) => {
-                s.is_some_and(|x| x.manual_level == Some(if id == GEAR + 4 { x.fan_max } else { LEVELS[id - GEAR] }) && !x.paused)
+                s.is_some_and(|x| x.manual_level == Some(LEVELS[id - GEAR]) && !x.paused)
             }
             CPU_INPUT => self.worker.signal.permits_cpu(),
             START_DEVICE => self.open_setting,
@@ -251,7 +251,7 @@ impl App {
         for (i, (name, reading, detail, c)) in [
             ("CPU 温度", cpu, cpu_name, CPU),
             ("GPU 温度", gpu, gpu_name, GPU),
-            ("当前风量", s.and_then(|v| v.level), fan_name, FAN),
+            ("设备回读", s.and_then(|v| v.level), fan_name, FAN),
         ]
         .into_iter()
         .enumerate()
