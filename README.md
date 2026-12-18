@@ -2,7 +2,7 @@
 
 **用米家空气净化器的顶出风，给笔记本辅助散热。** 把笔记本稳稳架在净化器上方，让向上的气流吹向机身底部。ThermalPurifier 读取电脑的 CPU / GPU 温度，在局域网内自动调节米家空气净化器 2 的风量。不用在玩游戏或渲染时来回拿手机调档。
 
-**0.7.3 · Windows x64 · main 分支**  ·  [已发布的稳定版本](https://github.com/mlu007/ThermalPurifier/releases/latest)
+**0.7.3 · Windows x64 便携版**  ·  [下载 v0.7.3](https://github.com/mlu007/ThermalPurifier/releases/tag/v0.7.3)
 
 ## 这个项目是怎么用的？
 
