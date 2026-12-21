@@ -246,6 +246,7 @@ mod native {
             self.stop();
             if let Some(dir) = &self.scratch {
                 for name in [
+                    "thermal-purifier.log",
                     "panel/status.json",
                     "panel/control.json",
                     "panel/cpu-source.txt",
@@ -727,7 +728,47 @@ mod native {
                 }
                 12 if self.page == 0 => {
                     r.out.push("DASHBOARD_TAB=PASS".into());
-                    r.ok = self.did_tray;
+                    // Exercise this test instance's native window only. Its temporary
+                    // config is live=false; no broadcast, reboot or device access.
+                    let Some(scratch) = &self.worker.scratch else {
+                        return;
+                    };
+                    self.config = Some(scratch.join("config.toml"));
+                    for (msg, w, flags) in [
+                        (WM_QUERYENDSESSION, 0, 0u32),
+                        (WM_ENDSESSION, 0, 0),
+                        (WM_ENDSESSION, 1, 0x8000_0000),
+                        (WM_ENDSESSION, 1, 1),
+                    ] {
+                        PostMessageW(self.hwnd, msg, w, flags as LPARAM);
+                    }
+                    r.step += 1;
+                    return;
+                }
+                13 => {
+                    if self.shutdown_handled || self.worker.signal.stopped() {
+                        r.out.push("FAIL_UNCONFIRMED_SHUTDOWN".into());
+                        EXIT
+                    } else {
+                        r.out.push("CANCEL_LOGOFF_CLOSEAPP_IGNORED=PASS".into());
+                        PostMessageW(self.hwnd, WM_ENDSESSION, 1, 0);
+                        r.step += 1;
+                        return;
+                    }
+                }
+                14 if self.shutdown_handled && self.worker.signal.stopped() => {
+                    let Some(scratch) = &self.worker.scratch else {
+                        return;
+                    };
+                    let text = fs::read_to_string(scratch.join("thermal-purifier.log"))
+                        .unwrap_or_default();
+                    if text.contains("received confirmed machine end-session")
+                        && text.contains("stage=config: device is not paired/live")
+                        && !text.contains("purifier confirmed off")
+                    {
+                        r.out.push("NATIVE_ENDSESSION_DRY_RUN=PASS".into());
+                        r.ok = self.did_tray;
+                    }
                     EXIT
                 }
                 _ => return,
@@ -766,8 +807,15 @@ mod native {
                             a.shutdown_handled = true;
                             if let Some(config) = a.config.clone() {
                                 // Stop thermal control so startup retry cannot race this off command.
-                                a.worker.stop();
-                                thermal_purifier::shutdown_power_off(&config);
+                                a.worker.signal.cancel();
+                                a.worker.wake();
+                                // No joining a blocked sensor/UDP reader on the GUI thread.
+                                // Drop this JoinHandle only for a confirmed OS shutdown.
+                                drop(a.worker.child.take());
+                                thermal_purifier::shutdown_power_off(
+                                    &config,
+                                    a.worker.signal.clone(),
+                                );
                             }
                         }
                         return 0;
@@ -921,6 +969,13 @@ mod native {
                     PostMessageW(old, SHOW_MSG, 0, 0);
                 }
                 return Ok(());
+            }
+            if !demo && !test {
+                // Ask to shut this process down before ordinary applications
+                // (default 0x280), while LAN networking is more likely available.
+                // Best effort only; no machine-wide timeout or settings changes.
+                let _ =
+                    windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x300, 0);
             }
             let worker = Worker::start(demo, test)?;
             let config = if demo || test || worker.child.is_none() {

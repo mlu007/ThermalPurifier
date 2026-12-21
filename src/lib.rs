@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex, TryLockError,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -139,6 +139,7 @@ fn simulate_cpu(samples: &[u8]) -> Result<(), String> {
 #[derive(Clone)]
 pub struct Monitor {
     stop: Arc<AtomicBool>,
+    send_gate: Arc<Mutex<()>>,
     control_revision: Arc<AtomicU64>,
     pub allow_argus: Arc<AtomicBool>,
 }
@@ -146,6 +147,7 @@ impl Monitor {
     pub fn new(cpu_on: bool) -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
+            send_gate: Arc::new(Mutex::new(())),
             control_revision: Arc::new(AtomicU64::new(0)),
             allow_argus: Arc::new(AtomicBool::new(cpu_on)),
         }
@@ -155,6 +157,17 @@ impl Monitor {
     }
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+    fn fence_sends(&self, deadline: Instant) -> bool {
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            match self.send_gate.try_lock() {
+                Ok(_) | Err(TryLockError::Poisoned(_)) => return true,
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(2)),
+            }
+        }
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -215,18 +228,67 @@ fn only_confirmed_machine_shutdown_or_restart_requests_power_off() {
 }
 
 #[cfg(windows)]
-pub fn shutdown_power_off(path: &Path) {
-    let Ok(cfg) = Config::read(path) else { return };
-    let Ok(Some(lan)) = make_lan(&cfg, path) else {
-        return;
-    };
-    let result = lan.power_off_at_shutdown();
-    if let Ok(mut log) = Log::new(&cfg, path) {
-        log.line(if result.is_ok() {
-            "shutdown: purifier confirmed off"
-        } else {
-            "shutdown: purifier off not verified"
-        });
+pub fn shutdown_power_off(path: &Path, monitor: Monitor) {
+    // GUI shutdown has a short OS-controlled grace period. Even a stalled
+    // disk/driver must not block WM_ENDSESSION indefinitely.
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(4000);
+    monitor.cancel();
+    let path = path.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if thread::Builder::new()
+        .name("shutdown-off".into())
+        .spawn(move || {
+            let cfg = Config::read(&path);
+            let log_path = cfg
+                .as_ref()
+                .ok()
+                .and_then(|c| c.log_file.as_deref())
+                .map(|f| Config::resolve(&path, f))
+                .unwrap_or_else(|| path.with_file_name("thermal-purifier.log"));
+            let mut log = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&log_path)
+                .ok();
+            let mut trace = |msg: &str| {
+                if let Some(f) = &mut log {
+                    let t = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let _ = writeln!(
+                        f,
+                        "[{t}] shutdown: {msg} elapsed_ms={}",
+                        start.elapsed().as_millis()
+                    );
+                    let _ = f.flush();
+                }
+            };
+            trace("received confirmed machine end-session");
+            let result: Result<(), String> = (|| {
+                let cfg = cfg
+                    .map_err(|_| "stage=config: invalid or unavailable configuration".to_owned())?;
+                let lan = make_lan(&cfg, &path)
+                    .map_err(|_| "stage=credentials: cannot initialize local device".to_owned())?
+                    .ok_or("stage=config: device is not paired/live")?;
+                trace("stage=fence-old-sends");
+                if !monitor.fence_sends(deadline) {
+                    return Err("stage=fence-old-sends: deadline".into());
+                }
+                lan.shutdown_until(deadline, &mut trace)
+            })();
+            match result {
+                Ok(()) => trace("purifier confirmed off"),
+                Err(reason) => trace(&format!("purifier off not verified: {reason}")),
+            }
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+        );
     }
 }
 
@@ -326,7 +388,7 @@ fn run_until(
     monitor: &Monitor,
 ) -> Result<(), String> {
     if let Some(ref mut appliance) = lan {
-        appliance.cancel_on(monitor.stop.clone());
+        appliance.cancel_on(monitor.stop.clone(), monitor.send_gate.clone());
     }
     let mut gpu = sensor::Gpu::default();
     let mut log = Log::new(cfg, path)?;

@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -24,17 +24,22 @@ const M1: &str = "zhimi.airpurifier.m1";
 const M2: &str = "zhimi.airpurifier.m2";
 const BAD_PACKET: &str = "miIO 回复格式无效，未确认操作";
 const NET_ERROR: &str = "无法与净化器通信，请检查同一局域网、IP 和 UDP 54321";
+const HELLO_TIMEOUT: &str = "净化器握手超时，请检查设备 IP 和局域网隔离";
+const RPC_TIMEOUT: &str = "miIO 请求超时，操作未确认，请检查网络和设备 Token";
+const BUDGET_END: &str = "shutdown deadline reached";
 const OFF: &str = "净化器已关闭，已跳过调速";
 
 pub struct Lan {
     target: SocketAddrV4,
     token: Zeroizing<[u8; 16]>,
     cancelled: Option<Arc<AtomicBool>>,
+    send_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl Lan {
-    pub(crate) fn cancel_on(&mut self, flag: Arc<AtomicBool>) {
+    pub(crate) fn cancel_on(&mut self, flag: Arc<AtomicBool>, gate: Arc<Mutex<()>>) {
         self.cancelled = Some(flag);
+        self.send_gate = Some(gate);
     }
     /// Validate configuration locally; this constructor does not use the network.
     pub fn new(ip: &str, token: &str) -> Result<Self, String> {
@@ -61,18 +66,21 @@ impl Lan {
             target: SocketAddrV4::new(ip, PORT),
             token: key,
             cancelled: None,
+            send_gate: None,
         })
     }
 
     /// The handshake alone is NOT proof of identity. Every new connection,
     /// including every write path, requires a verified miIO.info response.
     fn session(&self) -> Result<(Session<'_>, &'static str), String> {
-        self.session_with_timeout(TIMEOUT)
+        self.session_options(TIMEOUT, None, &mut |_| {})
     }
 
-    fn session_with_timeout(
+    fn session_options(
         &self,
         timeout: Duration,
+        deadline: Option<Instant>,
+        stage: &mut impl FnMut(&'static str),
     ) -> Result<(Session<'_>, &'static str), String> {
         if self
             .cancelled
@@ -81,6 +89,7 @@ impl Lan {
         {
             return Err("monitor cancelled".into());
         }
+        stage("handshake");
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| NET_ERROR)?;
         socket
             .set_read_timeout(Some(timeout))
@@ -92,7 +101,13 @@ impl Lan {
         socket.connect(self.target).map_err(|_| NET_ERROR)?;
         let mut hello = [0xff; 32];
         hello[..4].copy_from_slice(&[0x21, 0x31, 0, 32]);
-        let reply = exchange(&socket, &hello)?;
+        let io = IoGuard {
+            deadline,
+            timeout,
+            cancelled: self.cancelled.as_deref(),
+            gate: self.send_gate.as_deref(),
+        };
+        let reply = exchange(&socket, &hello, &io)?;
         if reply.len() != 32 || reply[..4] != hello[..4] {
             return Err("miIO 握手无效，请核对设备 IP".into());
         }
@@ -105,12 +120,13 @@ impl Lan {
         let mut session = Session {
             socket,
             token: &self.token,
-            cancelled: self.cancelled.as_deref(),
+            io,
             did,
             stamp: word(&reply[12..16]),
             id: u16::from_be_bytes(seed) % 9998,
         };
         // Never read, return or print any token from a handshake/miIO.info.
+        stage("authenticate-model");
         let info = session.call("miIO.info", json!([]))?;
         let model = match info.get("model").and_then(Value::as_str) {
             Some(M1) => M1,
@@ -158,21 +174,65 @@ impl Lan {
         Ok(())
     }
 
-    /// Time-limited, authenticated shutdown; never toggles power or retries open-endedly.
-    #[cfg(any(windows, test))]
+    /// Retry through fresh authenticated sessions. Always read state before re-sending explicit OFF.
+    #[cfg(test)]
     pub fn power_off_at_shutdown(&self) -> Result<(), String> {
-        let (mut session, _) = self.session_with_timeout(Duration::from_millis(250))?;
-        if !session.state()?.on {
-            return Ok(());
-        }
-        session.set("set_power", json!(["off"]))?;
-        for delay in [100, 250] {
-            std::thread::sleep(Duration::from_millis(delay));
-            if !session.state()?.on {
-                return Ok(());
+        self.shutdown_until(Instant::now() + Duration::from_secs(4), |_| {})
+    }
+    #[cfg(any(windows, test))]
+    pub(crate) fn shutdown_until(
+        &self,
+        deadline: Instant,
+        mut trace: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let mut last = String::new();
+        for attempt in 1..=4 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut stage = "start";
+            let mut mark = |s: &'static str| {
+                stage = s;
+                trace(&format!("attempt={attempt} stage={s}"));
+            };
+            let result: Result<(), String> = (|| {
+                let (mut session, _) =
+                    self.session_options(Duration::from_millis(700), Some(deadline), &mut mark)?;
+                mark("read-power");
+                if !session.state()?.on {
+                    return Ok(());
+                }
+                mark("send-explicit-off");
+                session.set("set_power", json!(["off"]))?;
+                for ms in [90, 180, 270] {
+                    if !wait_until(deadline, Duration::from_millis(ms)) {
+                        return Err(BUDGET_END.into());
+                    }
+                    mark("verify-off");
+                    if !session.state()?.on {
+                        return Ok(());
+                    }
+                }
+                Err("device still reports on".into())
+            })();
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last = format!("attempt={attempt} stage={stage}: {err}");
+                    trace(&last);
+                    if !matches!(
+                        err.as_str(),
+                        NET_ERROR | HELLO_TIMEOUT | RPC_TIMEOUT | "device still reports on"
+                    ) {
+                        return Err(last);
+                    }
+                    if attempt < 4 && !wait_until(deadline, Duration::from_millis(80)) {
+                        break;
+                    }
+                }
             }
         }
-        Err("关机请求已接收，但设备没有回读确认关机".into())
+        Err(format!("retry limit/deadline: {last}"))
     }
 
     #[cfg(test)]
@@ -248,7 +308,7 @@ struct State {
 struct Session<'a> {
     socket: UdpSocket,
     token: &'a [u8; 16],
-    cancelled: Option<&'a AtomicBool>,
+    io: IoGuard<'a>,
     did: u32,
     stamp: u32,
     id: u16,
@@ -259,10 +319,7 @@ impl Session<'_> {
         self.id = self.id % 9998 + 1;
         let request = json!({"id": self.id, "method": method, "params": params});
         let packet = encode(self.token, self.did, self.stamp.wrapping_add(1), &request)?;
-        if self.cancelled.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Err("monitor cancelled".into());
-        }
-        let raw = exchange(&self.socket, &packet)?;
+        let raw = exchange(&self.socket, &packet, &self.io)?;
         let (stamp, mut response) = decode(self.token, self.did, &raw)?;
         if response.get("id").and_then(Value::as_u64) != Some(self.id as u64) {
             return Err("miIO 回复编号不匹配，未确认操作".into());
@@ -307,18 +364,64 @@ impl Session<'_> {
 
 /// Single exchange: no hidden repeated writes on lost acknowledgments. The
 /// caller can reconnect and read back the state before retrying.
-fn exchange(socket: &UdpSocket, request: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    if socket.send(request).map_err(|_| NET_ERROR)? != request.len() {
-        return Err(NET_ERROR.into());
+struct IoGuard<'a> {
+    deadline: Option<Instant>,
+    timeout: Duration,
+    cancelled: Option<&'a AtomicBool>,
+    gate: Option<&'a Mutex<()>>,
+}
+impl IoGuard<'_> {
+    fn remaining(&self) -> Result<Duration, String> {
+        match self.deadline {
+            None => Ok(self.timeout),
+            Some(d) => d
+                .checked_duration_since(Instant::now())
+                .filter(|v| !v.is_zero())
+                .map(|v| v.min(self.timeout))
+                .ok_or_else(|| BUDGET_END.into()),
+        }
+    }
+    fn send(&self, socket: &UdpSocket, request: &[u8]) -> Result<(), String> {
+        // Fence only the send, never hold a lock while waiting for the peer.
+        let _lock = self
+            .gate
+            .map(|g| g.lock().unwrap_or_else(|p| p.into_inner()));
+        if self.cancelled.is_some_and(|v| v.load(Ordering::Acquire)) {
+            return Err("monitor cancelled".into());
+        }
+        if self.deadline.is_some() {
+            socket
+                .set_write_timeout(Some(self.remaining()?))
+                .map_err(|_| NET_ERROR)?;
+        }
+        if socket.send(request).map_err(|_| NET_ERROR)? != request.len() {
+            return Err(NET_ERROR.into());
+        }
+        Ok(())
+    }
+}
+fn wait_until(deadline: Instant, delay: Duration) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    std::thread::sleep(delay.min(left));
+    Instant::now() < deadline
+}
+fn exchange(
+    socket: &UdpSocket,
+    request: &[u8],
+    io: &IoGuard<'_>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    io.send(socket, request)?;
+    if io.deadline.is_some() {
+        socket
+            .set_read_timeout(Some(io.remaining()?))
+            .map_err(|_| NET_ERROR)?;
     }
     let mut buf = Zeroizing::new(vec![0; LIMIT + 1]);
     let n = socket.recv(&mut buf).map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock if request.len() == 32 => {
-            "净化器握手超时，请检查设备 IP 和局域网隔离"
+            HELLO_TIMEOUT
         }
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-            "miIO 请求超时，操作未确认，请检查网络和设备 Token"
-        }
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => RPC_TIMEOUT,
         _ => NET_ERROR,
     })?;
     if n > LIMIT {
@@ -517,7 +620,14 @@ mod tests {
             let mut stamp = STAMP;
             for (method, params, mut reply) in steps {
                 if method == "miIO.info" {
+                    if reply.get("_lose_first_hello") == Some(&Value::Bool(true)) {
+                        let (n, _) = socket.recv_from(&mut buf).unwrap();
+                        assert_eq!(n, 32);
+                    }
                     let (n, source) = socket.recv_from(&mut buf).unwrap();
+                    if let Some(ms) = reply.get("_delay_hello_ms").and_then(Value::as_u64) {
+                        thread::sleep(Duration::from_millis(ms));
+                    }
                     assert_eq!(n, 32);
                     assert_eq!(buf[..4], [0x21, 0x31, 0, 32]);
                     assert_eq!(buf[4..32], [0xff; 28]);
@@ -536,6 +646,9 @@ mod tests {
                 assert_eq!(request["params"], params);
                 let id = request["id"].as_u64().unwrap();
                 assert!((1..=9998).contains(&id));
+                if reply.get("_lose_reply") == Some(&Value::Bool(true)) {
+                    continue;
+                }
                 if reply.get("id").is_none() {
                     reply["id"] = json!(id);
                 }
@@ -612,17 +725,115 @@ mod tests {
         )
         .unwrap();
         assert!(using_fake(vec![info("unsupported")], Lan::power_off_at_shutdown).is_err());
-        assert!(using_fake(
-            vec![
+        let mut never_off = Vec::new();
+        for _ in 0..4 {
+            never_off.extend([
                 info(M1),
                 props("on", "favorite", 4),
                 ack("set_power", json!(["off"])),
                 props("on", "favorite", 4),
-                props("on", "favorite", 4)
+                props("on", "favorite", 4),
+                props("on", "favorite", 4),
+            ]);
+        }
+        assert!(using_fake(never_off, Lan::power_off_at_shutdown)
+            .unwrap_err()
+            .contains("still reports on"));
+    }
+
+    #[test]
+    fn shutdown_reauthenticates_after_one_lost_handshake() {
+        let mut model = info(M1);
+        model.2["_lose_first_hello"] = json!(true);
+        let mut events = vec![];
+        using_fake(
+            vec![
+                model,
+                props("on", "favorite", 0),
+                ack("set_power", json!(["off"])),
+                props("off", "favorite", 0),
             ],
-            Lan::power_off_at_shutdown
+            |lan| {
+                lan.shutdown_until(Instant::now() + Duration::from_secs(4), |s| {
+                    events.push(s.to_owned())
+                })
+            },
         )
-        .is_err());
+        .unwrap();
+        assert!(events
+            .iter()
+            .any(|s| s.contains("attempt=2 stage=authenticate-model")));
+    }
+
+    #[test]
+    fn shutdown_accepts_a_handshake_slower_than_the_old_250_ms_limit() {
+        let mut model = info(M1);
+        model.2["_delay_hello_ms"] = json!(380);
+        using_fake(
+            vec![model, props("off", "favorite", 0)],
+            Lan::power_off_at_shutdown,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shutdown_lost_off_ack_uses_fresh_verified_read_not_blind_replay() {
+        let mut off = ack("set_power", json!(["off"]));
+        off.2["_lose_reply"] = json!(true);
+        using_fake(
+            vec![
+                info(M1),
+                props("on", "favorite", 0),
+                off,
+                info(M1),
+                props("off", "favorite", 0),
+            ],
+            Lan::power_off_at_shutdown,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shutdown_does_not_claim_success_on_a_silent_network_and_respects_one_deadline() {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut lan = test_lan();
+        lan.target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.local_addr().unwrap().port());
+        let start = Instant::now();
+        let due = start + Duration::from_millis(140);
+        let err = lan.shutdown_until(due, |_| {}).unwrap_err();
+        assert!(err.contains("handshake"));
+        assert!(start.elapsed() < Duration::from_millis(650));
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(peer.recv_from(&mut buf).unwrap().0, 32);
+        assert!(peer.recv_from(&mut buf).is_err());
+    }
+
+    #[test]
+    fn stopped_monitor_cannot_send_after_the_shutdown_fence() {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        let monitor = crate::Monitor::new(false);
+        let locked = monitor.send_gate.lock().unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let io = IoGuard {
+                    timeout: TIMEOUT,
+                    deadline: None,
+                    gate: Some(&monitor.send_gate),
+                    cancelled: Some(&monitor.stop),
+                };
+                io.send(&socket, b"old monitor packet")
+            });
+            monitor.cancel();
+            assert!(!monitor.fence_sends(Instant::now() + Duration::from_millis(15)));
+            drop(locked);
+            assert!(monitor.fence_sends(Instant::now() + Duration::from_secs(1)));
+            assert!(worker.join().unwrap().is_err());
+        });
+        assert!(peer.recv_from(&mut [0; 64]).is_err());
     }
 
     #[test]

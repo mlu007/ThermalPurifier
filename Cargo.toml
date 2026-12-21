@@ -1,6 +1,6 @@
 [package]
 name = "thermal-purifier"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 default-run = "thermal-tray"
 description = "Windows temperature automation for Xiaomi Air Purifier 2"
